@@ -1,0 +1,47 @@
+# Dependencies & package manager artifacts
+node_modules/
+.pnpm-store/
+
+# Build & Vite outputs
+dist/
+.vite/
+*.tsbuildinfo
+
+# Test & coverage outputs
+coverage/
+.vitest/
+playwright-report/
+test-results/
+
+# Environment & secrets
+.env
+.env.*
+*.local
+
+# Logs
+*.log
+npm-debug.log*
+pnpm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Python / E2E caches
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.venv/
+venv/
+
+# Agent & workspace scratch
+.agents/
+
+# OS & editor junk
+.DS_Store
+._*
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
