@@ -109,8 +109,16 @@ const ICON_RESET =
 const ICON_DETONATE =
   '<svg viewBox="0 0 24 24" aria-hidden="true"><polygon points="12,2 14.8,8.2 21.5,9 16.4,13.6 17.8,20.5 12,17 6.2,20.5 7.6,13.6 2.5,9 9.2,8.2" fill="currentColor"/></svg>';
 
+interface StageItemRefs {
+  button: HTMLButtonElement;
+  idSpan: HTMLElement;
+  starsSpan: HTMLElement;
+  nameSpan: HTMLElement;
+}
+
 function formatStars(count: number): string {
-  const c = Math.max(0, Math.min(3, Math.round(count)));
+  const safe = Number.isFinite(count) ? count : 0;
+  const c = Math.max(0, Math.min(3, Math.round(safe)));
   return '★'.repeat(c) + '☆'.repeat(3 - c);
 }
 
@@ -160,7 +168,7 @@ export class HudManager {
   private readonly stagesGrid: HTMLElement;
   private readonly endlessBtn: HTMLButtonElement;
   private readonly endlessBestSpan: HTMLElement;
-  private readonly stageItemButtons: HTMLButtonElement[] = [];
+  private readonly stageItemButtons: StageItemRefs[] = [];
 
   private stageSelectOpen = false;
   private toastTimer: ReturnType<typeof setTimeout> | null = null;
@@ -485,11 +493,19 @@ export class HudManager {
         `Stage ${idx + 1}`,
       );
       btn.setAttribute('data-stage-index', String(idx));
+      const topSpan = this.el('span', 'hud-stage-item-top');
+      const idSpan = this.el('span');
+      const starsSpan = this.el('span', 'hud-stage-item-stars');
+      topSpan.appendChild(idSpan);
+      topSpan.appendChild(starsSpan);
+      const nameSpan = this.el('span', 'hud-stage-item-name');
+      btn.appendChild(topSpan);
+      btn.appendChild(nameSpan);
       this.bindButton(btn, () => {
         this.closeStageSelect();
         this.callbacks.onSelectStage(idx);
       });
-      this.stageItemButtons.push(btn);
+      this.stageItemButtons.push({ button: btn, idSpan, starsSpan, nameSpan });
       this.stagesGrid.appendChild(btn);
     }
 
@@ -544,24 +560,43 @@ export class HudManager {
       this.defeatOverlay.hidden = !isDefeat;
     }
 
+    const safeStageIndex = Number.isFinite(state.stageIndex)
+      ? Math.max(0, Math.floor(state.stageIndex))
+      : 0;
+    const safeTotalStages = Number.isFinite(state.totalStages)
+      ? Math.max(1, Math.floor(state.totalStages))
+      : 12;
+    const safeShots = Number.isFinite(state.shotsRemaining)
+      ? Math.max(0, Math.floor(state.shotsRemaining))
+      : 0;
+    const safeScore = Number.isFinite(state.score) ? Math.max(0, Math.round(state.score)) : 0;
+    const safeStars = Number.isFinite(state.stars)
+      ? Math.max(0, Math.min(3, Math.round(state.stars)))
+      : 0;
+    const safeEndlessBest = Number.isFinite(state.endlessBestScore)
+      ? Math.max(0, Math.round(state.endlessBestScore))
+      : 0;
+
     // 2. Stage title pill (primitive dirty-check avoids per-call template string allocation)
     if (
       state.isEndless !== this.lastStageEndless ||
-      state.stageIndex !== this.lastStageIdx ||
+      safeStageIndex !== this.lastStageIdx ||
       state.stageName !== this.lastStageName
     ) {
       this.lastStageEndless = state.isEndless;
-      this.lastStageIdx = state.stageIndex;
+      this.lastStageIdx = safeStageIndex;
       this.lastStageName = state.stageName;
       this.stageText.textContent = state.isEndless
         ? `∞ · ${state.stageName}`
-        : `${state.stageIndex + 1} · ${state.stageName}`;
+        : `${safeStageIndex + 1} · ${state.stageName}`;
     }
 
     // 3. Collapse progress bar & percentage
-    const pct = Math.max(0, Math.min(100, Math.round(state.collapseRatio * 100)));
-    const cleared = state.collapseRatio >= state.collapseThreshold;
-    const thresholdPct = Math.max(10, Math.min(100, Math.round(state.collapseThreshold * 100)));
+    const safeRatio = Number.isFinite(state.collapseRatio) ? state.collapseRatio : 0;
+    const safeThreshold = Number.isFinite(state.collapseThreshold) ? state.collapseThreshold : 0.8;
+    const pct = Math.max(0, Math.min(100, Math.round(safeRatio * 100)));
+    const cleared = safeRatio >= safeThreshold;
+    const thresholdPct = Math.max(10, Math.min(100, Math.round(safeThreshold * 100)));
 
     if (pct !== this.lastCollapsePct) {
       this.lastCollapsePct = pct;
@@ -578,16 +613,16 @@ export class HudManager {
     }
 
     // 4. Shots & Score pills (numeric dirty-check avoids string allocations)
-    if (state.shotsRemaining !== this.lastShotsRemaining) {
-      this.lastShotsRemaining = state.shotsRemaining;
-      this.shotsPill.textContent = `Shots ${state.shotsRemaining}`;
-      this.shotsPill.setAttribute('data-low', state.shotsRemaining <= 1 ? 'true' : 'false');
+    if (safeShots !== this.lastShotsRemaining) {
+      this.lastShotsRemaining = safeShots;
+      this.shotsPill.textContent = `Shots ${safeShots}`;
+      this.shotsPill.setAttribute('data-low', safeShots <= 1 ? 'true' : 'false');
     }
 
-    if (state.score !== this.lastScoreVal || state.stars !== this.lastStarsVal) {
-      this.lastScoreVal = state.score;
-      this.lastStarsVal = state.stars;
-      this.scorePill.textContent = `${state.score} · ★${state.stars}`;
+    if (safeScore !== this.lastScoreVal || safeStars !== this.lastStarsVal) {
+      this.lastScoreVal = safeScore;
+      this.lastStarsVal = safeStars;
+      this.scorePill.textContent = `${safeScore} · ★${safeStars}`;
     }
 
     // 5. Mute state
@@ -631,7 +666,7 @@ export class HudManager {
 
     // 8. Victory / Defeat result summaries
     const nextLabel =
-      !state.isEndless && state.stageIndex >= state.totalStages - 1
+      !state.isEndless && safeStageIndex >= safeTotalStages - 1
         ? 'Endless Spire'
         : state.isEndless
           ? 'Next Spire'
@@ -644,26 +679,26 @@ export class HudManager {
 
     if (
       state.phase !== this.lastResultPhase ||
-      state.stars !== this.lastResultStars ||
-      state.score !== this.lastResultScore ||
+      safeStars !== this.lastResultStars ||
+      safeScore !== this.lastResultScore ||
       pct !== this.lastResultPct ||
       thresholdPct !== this.lastResultThresholdPct ||
       state.bonuses !== this.lastBonusesRef ||
       state.bonuses.length !== this.lastBonusesLen
     ) {
       this.lastResultPhase = state.phase;
-      this.lastResultStars = state.stars;
-      this.lastResultScore = state.score;
+      this.lastResultStars = safeStars;
+      this.lastResultScore = safeScore;
       this.lastResultPct = pct;
       this.lastResultThresholdPct = thresholdPct;
       this.lastBonusesRef = state.bonuses;
       this.lastBonusesLen = state.bonuses.length;
 
-      const resultKey = `${state.phase}:${state.stars}:${state.score}:${pct}:${thresholdPct}:${state.bonuses.join('|')}`;
+      const resultKey = `${state.phase}:${safeStars}:${safeScore}:${pct}:${thresholdPct}:${state.bonuses.join('|')}`;
       if (resultKey !== this.lastResultKey) {
         this.lastResultKey = resultKey;
-        this.victoryStarsEl.textContent = formatStars(state.stars);
-        this.victoryScoreEl.textContent = `Score ${state.score}`;
+        this.victoryStarsEl.textContent = formatStars(safeStars);
+        this.victoryScoreEl.textContent = `Score ${safeScore}`;
         this.victoryCollapseEl.textContent = `Collapse ${pct}%`;
 
         this.victoryBonusesEl.innerHTML = '';
@@ -678,7 +713,7 @@ export class HudManager {
     }
 
     // 9. Stage Select grid items (reference fast-path skips .map().join() when unchanged)
-    const activeStageKey = state.isEndless ? -1 : state.stageIndex;
+    const activeStageKey = state.isEndless ? -1 : safeStageIndex;
     if (
       state.stages !== this.lastStagesRef ||
       state.stages.length !== this.lastStagesLen ||
@@ -689,30 +724,45 @@ export class HudManager {
       this.lastStagesActiveKey = activeStageKey;
 
       const stagesGridKey = `${activeStageKey}:${state.stages
-        .map((s) => `${s.id}:${s.bestStars}:${s.unlocked ? 1 : 0}`)
+        .map((s, idx) => {
+          const sid = Number.isFinite(s.id) ? Math.max(1, Math.floor(s.id)) : idx + 1;
+          const sStars = Number.isFinite(s.bestStars)
+            ? Math.max(0, Math.min(3, Math.round(s.bestStars)))
+            : 0;
+          return `${sid}:${s.name}:${sStars}:${s.unlocked ? 1 : 0}`;
+        })
         .join(',')}`;
       if (stagesGridKey !== this.lastStagesGridKey) {
         this.lastStagesGridKey = stagesGridKey;
         for (let i = 0; i < this.stageItemButtons.length; i++) {
-          const btn = this.stageItemButtons[i]!;
+          const item = this.stageItemButtons[i]!;
+          const btn = item.button;
           const summary = state.stages[i];
           if (!summary) {
             btn.hidden = true;
             continue;
           }
+          const safeSummaryId = Number.isFinite(summary.id)
+            ? Math.max(1, Math.floor(summary.id))
+            : i + 1;
+          const safeSummaryStars = Number.isFinite(summary.bestStars)
+            ? Math.max(0, Math.min(3, Math.round(summary.bestStars)))
+            : 0;
           btn.hidden = false;
-          const active = !state.isEndless && state.stageIndex === summary.index;
+          const active = !state.isEndless && safeStageIndex === summary.index;
           btn.setAttribute('data-active', active ? 'true' : 'false');
           btn.setAttribute('data-unlocked', summary.unlocked ? 'true' : 'false');
-          btn.setAttribute('aria-label', `Stage ${summary.id}: ${summary.name}`);
-          btn.innerHTML = `<span class="hud-stage-item-top"><span>#${summary.id}</span><span class="hud-stage-item-stars">${formatStars(summary.bestStars)}</span></span><span class="hud-stage-item-name">${summary.name}</span>`;
+          btn.setAttribute('aria-label', `Stage ${safeSummaryId}: ${summary.name}`);
+          item.idSpan.textContent = `#${safeSummaryId}`;
+          item.starsSpan.textContent = formatStars(safeSummaryStars);
+          item.nameSpan.textContent = summary.name;
         }
       }
     }
 
-    if (state.endlessBestScore !== this.lastEndlessBest) {
-      this.lastEndlessBest = state.endlessBestScore;
-      this.endlessBestSpan.textContent = `Best ${state.endlessBestScore}`;
+    if (safeEndlessBest !== this.lastEndlessBest) {
+      this.lastEndlessBest = safeEndlessBest;
+      this.endlessBestSpan.textContent = `Best ${safeEndlessBest}`;
     }
   }
 
@@ -733,6 +783,17 @@ export class HudManager {
         this.toastEl.hidden = true;
       }
     }, safeMs);
+  }
+
+  public clearToast(): void {
+    if (this.toastTimer !== null) {
+      clearTimeout(this.toastTimer);
+      this.toastTimer = null;
+    }
+    if (!this.disposed) {
+      this.toastEl.hidden = true;
+      this.toastEl.textContent = '';
+    }
   }
 
   public openStageSelect(): void {

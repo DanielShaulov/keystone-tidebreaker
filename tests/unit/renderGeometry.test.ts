@@ -1,12 +1,14 @@
 import * as THREE from 'three';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { BlockShape, BlockSpec, MaterialKind } from '../../src/core/types';
+import { generateEndlessStage } from '../../src/levels/EndlessGenerator';
 import {
   BlockBatchRenderer,
   createBlockMesh,
   disposeGeometryCache,
   getGeometryCacheSize,
   onGeometryCacheContextLost,
+  pruneGeometryCache,
 } from '../../src/render/ArchitecturalGeometry';
 import { createMaterialSet } from '../../src/render/ProceduralMaterials';
 
@@ -476,6 +478,82 @@ describe('ArchitecturalGeometry & BlockBatchRenderer (F11)', () => {
       expect(probedAgain.geometry).toBe(probed.geometry);
       expect(probedAgain.geometry.getAttribute('position').count).toBeGreaterThan(0);
     } finally {
+      mats.dispose();
+    }
+  });
+
+  it('T5-C3B-03: bounds geometryCache growth across 65 Endless Spire waves via pruneGeometryCache(200) while preserving active mesh BufferAttributes', () => {
+    disposeGeometryCache();
+    const mats = createMaterialSet();
+    let activeBatch: BlockBatchRenderer | null = null;
+    try {
+      // Edge-case argument sanitization checks
+      expect(pruneGeometryCache(Number.POSITIVE_INFINITY)).toBe(0);
+      expect(pruneGeometryCache(Number.NaN)).toBe(0);
+
+      // Verify LRU recency: oldest untouched entry is evicted before recently hit entry
+      const firstMesh = createBlockMesh(
+        { id: 'lru_old', shape: 'box', material: 'limestone', position: { x: 0, y: 0, z: 0 }, size: { x: 1.11, y: 1.11, z: 1.11 } },
+        mats,
+      ) as THREE.Mesh;
+      const secondMesh = createBlockMesh(
+        { id: 'lru_keep', shape: 'box', material: 'limestone', position: { x: 0, y: 0, z: 0 }, size: { x: 2.22, y: 2.22, z: 2.22 } },
+        mats,
+      ) as THREE.Mesh;
+      const oldDisposeSpy = vi.spyOn(firstMesh.geometry, 'dispose');
+      const keepDisposeSpy = vi.spyOn(secondMesh.geometry, 'dispose');
+      // Touch lru_old again so lru_keep becomes the oldest entry
+      createBlockMesh(
+        { id: 'lru_old_hit', shape: 'box', material: 'concrete', position: { x: 0, y: 0, z: 0 }, size: { x: 1.11, y: 1.11, z: 1.11 } },
+        mats,
+      );
+      expect(pruneGeometryCache(1)).toBe(1);
+      expect(getGeometryCacheSize()).toBe(1);
+      expect(keepDisposeSpy).toHaveBeenCalledTimes(1);
+      expect(oldDisposeSpy).not.toHaveBeenCalled();
+
+      // Negative maxEntries clamps to 0 and clears cache cleanly
+      expect(pruneGeometryCache(-10)).toBe(1);
+      expect(getGeometryCacheSize()).toBe(0);
+
+      let totalEvicted = 0;
+      for (let i = 0; i < 65; i++) {
+        const wave = generateEndlessStage(1337 + i, i + 1);
+        activeBatch?.dispose();
+        activeBatch = null;
+
+        totalEvicted += pruneGeometryCache(200);
+        expect(getGeometryCacheSize()).toBeLessThanOrEqual(200);
+
+        activeBatch = new BlockBatchRenderer(wave.blocks, mats);
+        activeBatch.commitUpdates();
+      }
+
+      // Over 65 distinct Endless waves (~550+ unbounded keys), pruning must have actively evicted stale entries
+      expect(totalEvicted).toBeGreaterThan(250);
+      expect(getGeometryCacheSize()).toBeLessThanOrEqual(230);
+
+      // Active wave's InstancedMeshes retain valid non-empty BufferAttributes and finite instance matrices
+      expect(activeBatch).not.toBeNull();
+      let meshCount = 0;
+      activeBatch!.root.traverse((obj) => {
+        if (obj instanceof THREE.InstancedMesh) {
+          meshCount++;
+          const posAttr = obj.geometry.getAttribute('position');
+          expect(posAttr).toBeDefined();
+          expect(posAttr.count).toBeGreaterThan(0);
+          expect(obj.count).toBeGreaterThan(0);
+        }
+      });
+      expect(meshCount).toBeGreaterThan(0);
+
+      // After disposing the final wave and pruning, cache sits strictly <= 200
+      activeBatch!.dispose();
+      activeBatch = null;
+      pruneGeometryCache(200);
+      expect(getGeometryCacheSize()).toBeLessThanOrEqual(200);
+    } finally {
+      activeBatch?.dispose();
       mats.dispose();
     }
   });

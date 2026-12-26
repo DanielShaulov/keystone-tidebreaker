@@ -33,6 +33,7 @@ import {
   type SceneManagerLike,
   type VfxSystemLike,
 } from '../../src/game/GameController';
+import { AudioEngine } from '../../src/audio/AudioEngine';
 import {
   InputManager,
   type InputCallbacks,
@@ -41,7 +42,14 @@ import {
 import { generateEndlessStage } from '../../src/levels/EndlessGenerator';
 import { ProgressionStore, type StorageLike } from '../../src/levels/ProgressionStore';
 import { CAMPAIGN_STAGES } from '../../src/levels/stages';
+import {
+  BlockBatchRenderer,
+  disposeGeometryCache,
+  getGeometryCacheSize,
+  pruneGeometryCache,
+} from '../../src/render/ArchitecturalGeometry';
 import { CameraRig } from '../../src/render/CameraRig';
+import { createMaterialSet, type MaterialSet } from '../../src/render/ProceduralMaterials';
 import { HudManager, type HudCallbacks, type HudState } from '../../src/ui/HudManager';
 
 // ============================================================================
@@ -320,6 +328,7 @@ function createControllerHarness(options?: {
       lastHudState = state;
     }),
     showToast: vi.fn(),
+    clearToast: vi.fn(),
     openStageSelect: vi.fn(() => {
       stageSelectOpen = true;
       capturedHudCallbacks.onModalToggle?.(true);
@@ -648,6 +657,55 @@ describe('F16 — Scoring, Ballistic Aim, GameController, HUD & M1 Parity Regres
       expect(debug.getState().phase).toBe('aiming');
     });
 
+    it('resets cleanly and idempotently when onReset is triggered (including double-tap) from phase === victory', () => {
+      const h = createControllerHarness();
+      const debug = h.controller.getDebugApi();
+      h.controller.startGame();
+
+      // Drive Stage 1 to immediate victory (mirrors T1_HUD_04, T1_PHYS_04, T2_HUD_02)
+      h.getInputCallbacks().onLaunch?.(makeAim({ power: 0.78 }));
+      h.setNextStepOutput({
+        collapseRatio: 1.0,
+        activeBodiesCount: 0,
+        allSettled: true,
+        projectilePoses: [],
+        impacts: [],
+        splashes: [],
+        fractures: [],
+        explosions: [],
+      });
+      h.getLoopCallbacks().onFixedStep(FIXED_DT, 0.5);
+      h.getLoopCallbacks().onRender(0.5, 0.016, 0.516);
+      expect(debug.getState().phase).toBe('victory');
+      expect(h.getLastHudState()?.phase).toBe('victory');
+
+      const loadCallsBefore = vi.mocked(h.physics.loadStage).mock.calls.length;
+
+      // Tap 1 on top-bar btn-reset during victory immediately dismisses overlay & resets stage
+      h.getHudCallbacks().onReset();
+      const st1 = debug.getState();
+      expect(st1.phase).toBe('aiming');
+      expect(st1.shotsUsed).toBe(0);
+      expect(st1.shotsRemaining).toBe(CAMPAIGN_STAGES[0]!.shotBudget);
+      expect(st1.collapseRatio).toBe(0);
+      expect(st1.stars).toBe(0);
+      expect(st1.score).toBe(0);
+      expect(st1.allSettled).toBe(true);
+      expect(h.getLastHudState()?.phase).toBe('aiming');
+      expect(h.input.setAimingEnabled).toHaveBeenLastCalledWith(true);
+
+      // Tap 2 (50ms double-reset in T2_HUD_02) is 100% idempotent with zero leaked BlockBatch instances
+      h.getHudCallbacks().onReset();
+      const st2 = debug.getState();
+      expect(st2.phase).toBe('aiming');
+      expect(st2.shotsUsed).toBe(0);
+      expect(st2.shotsRemaining).toBe(CAMPAIGN_STAGES[0]!.shotBudget);
+      expect(st2.collapseRatio).toBe(0);
+      expect(h.physics.loadStage).toHaveBeenCalledTimes(loadCallsBefore + 2);
+      const liveBatches = h.createdBatches.filter((b) => !b.disposed);
+      expect(liveBatches).toHaveLength(1);
+    });
+
     it('transitions to defeat when shots are exhausted without reaching threshold (and supports timeout fallback)', () => {
       const h = createControllerHarness();
       const debug = h.controller.getDebugApi();
@@ -886,6 +944,129 @@ describe('F16 — Scoring, Ballistic Aim, GameController, HUD & M1 Parity Regres
       h.getLoopCallbacks().onRender(0.5, 0.016, 2.32);
       expect(h.sceneManager.render).toHaveBeenCalledTimes(1);
     });
+
+    it('T5-A-01: enforces visibility, context-loss, and modal lifecycle guards across restore, reset, detonate, aim, orbitEnd, and startGame', () => {
+      // 1. hide -> handleContextLost() -> handleContextRestored() -> show
+      const h1 = createControllerHarness();
+      h1.controller.renderInitialFrame();
+      h1.controller.startGame();
+      vi.mocked(h1.sceneManager.render).mockClear();
+      vi.mocked(h1.input.setAimingEnabled).mockClear();
+
+      h1.getLoopCallbacks().onVisibilityChange?.(true);
+      h1.controller.handleContextLost();
+      h1.controller.handleContextRestored();
+      // Must NOT render while hidden, and aiming stays disabled until visible
+      expect(h1.sceneManager.render).toHaveBeenCalledTimes(0);
+      expect(h1.input.setAimingEnabled).not.toHaveBeenCalledWith(true);
+
+      // Returning to foreground flushes restored dirty frame and re-enables aiming
+      h1.getLoopCallbacks().onVisibilityChange?.(false);
+      expect(h1.sceneManager.render).toHaveBeenCalledTimes(1);
+      expect(h1.input.setAimingEnabled).toHaveBeenLastCalledWith(true);
+
+      // 2. detonateBreach / resetStage / loadCampaignStage / closeStageSelect / onAimMove / onOrbitEnd while contextLostPaused or visibilityPaused
+      const h2 = createControllerHarness();
+      h2.sceneManager.isSoftwareProfileActive = vi.fn(() => true);
+      h2.controller.renderInitialFrame();
+      h2.controller.loadCampaignStage(1, 'aiming');
+      h2.controller.selectOrdnance('breach');
+      h2.getInputCallbacks().onLaunch?.(makeAim({ power: 0.78 }));
+      expect(h2.controller.getDebugState().phase).toBe('simulating');
+      expect(h2.physics.hasArmedBreach()).toBe(true);
+
+      h2.controller.handleContextLost();
+      vi.mocked(h2.sceneManager.render).mockClear();
+      vi.mocked(h2.input.setAimingEnabled).mockClear();
+      vi.mocked(h2.vfx.updateTrajectoryPreview).mockClear();
+
+      // detonateBreach blocked while contextLostPaused
+      expect(h2.controller.detonateBreach()).toBe(false);
+      // resetStage, loadCampaignStage, modal close, aim move, orbit end must NOT render or re-enable aiming while lost
+      h2.controller.resetStage();
+      h2.controller.loadCampaignStage(0, 'aiming');
+      h2.hud.openStageSelect();
+      h2.hud.closeStageSelect();
+      h2.getInputCallbacks().onAimMove?.(makeAim({ power: 0.8 }));
+      h2.getInputCallbacks().onOrbitEnd?.();
+      expect(h2.sceneManager.render).toHaveBeenCalledTimes(0);
+      expect(h2.input.setAimingEnabled).not.toHaveBeenCalledWith(true);
+      expect(
+        vi.mocked(h2.vfx.updateTrajectoryPreview).mock.calls.some((args) => args[2] === true),
+      ).toBe(false);
+
+      // Same guards while visibilityPaused (context restored, tab hidden)
+      h2.controller.handleContextRestored();
+      h2.getLoopCallbacks().onVisibilityChange?.(true);
+      vi.mocked(h2.sceneManager.render).mockClear();
+      vi.mocked(h2.input.setAimingEnabled).mockClear();
+      h2.controller.loadCampaignStage(1, 'aiming');
+      h2.hud.openStageSelect();
+      h2.hud.closeStageSelect();
+      h2.getInputCallbacks().onAimMove?.(makeAim({ power: 0.8 }));
+      h2.getInputCallbacks().onOrbitEnd?.();
+      expect(h2.sceneManager.render).toHaveBeenCalledTimes(0);
+      expect(h2.input.setAimingEnabled).not.toHaveBeenCalledWith(true);
+
+      // Returning visible flushes dirty frame and re-enables aiming
+      h2.getLoopCallbacks().onVisibilityChange?.(false);
+      expect(h2.sceneManager.render).toHaveBeenCalledTimes(1);
+      expect(h2.input.setAimingEnabled).toHaveBeenLastCalledWith(true);
+
+      // detonateBreach also blocked when not simulating (e.g. aiming)
+      h2.setArmedBreach(true);
+      expect(h2.controller.detonateBreach()).toBe(false);
+
+      // 3. startGame() while Stage Select modal is open from 'title' keeps aiming disabled until modal closes
+      const h3 = createControllerHarness();
+      h3.controller.renderInitialFrame();
+      h3.hud.openStageSelect();
+      vi.mocked(h3.input.setAimingEnabled).mockClear();
+      h3.controller.startGame();
+      expect(h3.controller.getDebugState().phase).toBe('aiming');
+      expect(h3.input.setAimingEnabled).toHaveBeenLastCalledWith(false);
+      h3.hud.closeStageSelect();
+      expect(h3.input.setAimingEnabled).toHaveBeenLastCalledWith(true);
+    });
+
+    it('T5-B-02: blocks KeyR (onResetKey) and Digit1-Digit4 (onSelectOrdnanceSlot) while Stage Select modal is open or in non-gameplay phases', () => {
+      const h = createControllerHarness();
+      h.controller.renderInitialFrame();
+
+      // In 'title' phase: Digit1-4 and KeyR must be no-ops
+      const loadsOnTitle = vi.mocked(h.physics.loadStage).mock.calls.length;
+      h.getInputCallbacks().onSelectOrdnanceSlot?.(1);
+      h.getInputCallbacks().onResetKey?.();
+      expect(vi.mocked(h.physics.loadStage).mock.calls.length).toBe(loadsOnTitle);
+
+      // Load Stage 2 (allows 'slug' and 'breach'), open Stage Select modal
+      h.controller.loadCampaignStage(1, 'aiming');
+      expect(h.controller.getDebugState().selectedOrdnance).toBe('slug');
+      h.hud.openStageSelect();
+      const loadsBeforeModalKeys = vi.mocked(h.physics.loadStage).mock.calls.length;
+
+      h.getInputCallbacks().onSelectOrdnanceSlot?.(1);
+      h.getInputCallbacks().onResetKey?.();
+      expect(h.controller.getDebugState().selectedOrdnance).toBe('slug');
+      expect(vi.mocked(h.physics.loadStage).mock.calls.length).toBe(loadsBeforeModalKeys);
+      expect(h.hud.isStageSelectOpen()).toBe(true);
+
+      // Close modal -> Digit2 switches to 'breach', KeyR resets stage
+      h.hud.closeStageSelect();
+      h.getInputCallbacks().onSelectOrdnanceSlot?.(1);
+      expect(h.controller.getDebugState().selectedOrdnance).toBe('breach');
+      h.getInputCallbacks().onResetKey?.();
+      expect(vi.mocked(h.physics.loadStage).mock.calls.length).toBe(loadsBeforeModalKeys + 1);
+
+      // Drive to victory -> Digit2 ignored in victory phase
+      h.getInputCallbacks().onLaunch?.(makeAim({ power: 0.78 }));
+      h.setNextStepOutput({ collapseRatio: 1.0, allSettled: true, projectilePoses: [] });
+      h.getLoopCallbacks().onFixedStep(FIXED_DT, 0.5);
+      h.getLoopCallbacks().onRender(0.5, 0.016, 0.516);
+      expect(h.controller.getDebugState().phase).toBe('victory');
+      h.getInputCallbacks().onSelectOrdnanceSlot?.(1);
+      expect(h.controller.getDebugState().selectedOrdnance).toBe('slug');
+    });
   });
 
   describe('HudManager semantic controls, visibility exclusivity, restrictions & isolation', () => {
@@ -1049,6 +1230,258 @@ describe('F16 — Scoring, Ballistic Aim, GameController, HUD & M1 Parity Regres
       expect(hud.isStageSelectOpen()).toBe(false);
       expect(root.children).toHaveLength(0);
     });
+
+    it('keeps .hud-top stacked above .hud-overlay-result and below .hud-modal-stages while hidden on title', () => {
+      const nodeProcess = (
+        globalThis as {
+          process?: {
+            getBuiltinModule?: (
+              id: string,
+            ) => { readFileSync: (path: URL, encoding: 'utf8') => string } | undefined;
+          };
+        }
+      ).process;
+      const fsMod = nodeProcess?.getBuiltinModule?.('node:fs');
+      expect(fsMod).toBeDefined();
+
+      const cssUrl = new URL('../../src/styles/main.css', import.meta.url);
+      const mainCss = fsMod!.readFileSync(cssUrl, 'utf8');
+
+      const readZIndex = (selectorRe: RegExp, label: string): number => {
+        const blockMatch = mainCss.match(selectorRe);
+        expect(blockMatch, `Missing CSS block for ${label}`).not.toBeNull();
+        const zMatch = blockMatch![0].match(/z-index\s*:\s*(\d+)\s*;/);
+        expect(zMatch, `Missing z-index in ${label}`).not.toBeNull();
+        return Number(zMatch![1]);
+      };
+
+      const zCanvas = readZIndex(/#game-canvas\s*\{[^}]*\}/, '#game-canvas');
+      const zHudRoot = readZIndex(/#hud-root\s*\{[^}]*\}/, '#hud-root');
+      const zBottom = readZIndex(/\.hud-bottom\s*\{[^}]*\}/, '.hud-bottom');
+      const zToast = readZIndex(/\.hud-toast-layer\s*\{[^}]*\}/, '.hud-toast-layer');
+      const zOverlay = readZIndex(/\.hud-overlay\s*\{[^}]*\}/, '.hud-overlay');
+      const zTop = readZIndex(/\.hud-top\s*\{[^}]*\}/, '.hud-top');
+      const zStagesModal = readZIndex(/\.hud-modal-stages\s*\{[^}]*\}/, '.hud-modal-stages');
+
+      expect(zCanvas).toBeLessThan(zHudRoot);
+      expect(zBottom).toBeLessThan(zToast);
+      expect(zToast).toBeLessThan(zOverlay);
+      expect(zOverlay).toBeLessThan(zTop);
+      expect(zTop).toBeLessThan(zStagesModal);
+
+      // .hud-overlay-result must not override z-index above .hud-top and must reserve top clearance
+      const resultBlock = mainCss.match(/\.hud-overlay-result\s*\{[^}]*\}/);
+      expect(resultBlock).not.toBeNull();
+      expect(resultBlock![0]).not.toMatch(/z-index\s*:/);
+      expect(resultBlock![0]).toMatch(/padding-top\s*:\s*calc\(var\(--hud-top\)\s*\+\s*84px\)/);
+
+      // .hud-top container remains pointer-events: none so only .hud-btn controls intercept taps
+      const topBlock = mainCss.match(/\.hud-top\s*\{[^}]*\}/);
+      expect(topBlock![0]).toMatch(/pointer-events\s*:\s*none\s*;/);
+
+      // Verify HudManager hides .hud-top on title, keeps it active on victory/defeat, and lets btn-reset/btn-stages fire
+      const doc = new MockDocument();
+      const root = doc.createElement('div');
+      const callbacks: HudCallbacks = {
+        onUserGesture: vi.fn(),
+        onPlay: vi.fn(),
+        onReset: vi.fn(),
+        onToggleMute: vi.fn(),
+        onSelectOrdnance: vi.fn(),
+        onDetonate: vi.fn(),
+        onSelectStage: vi.fn(),
+        onSelectEndless: vi.fn(),
+        onNextStage: vi.fn(),
+        onReplay: vi.fn(),
+        onRetry: vi.fn(),
+        onModalToggle: vi.fn(),
+      };
+      const hud = new HudManager(root as unknown as HTMLElement, callbacks);
+      const topBar = root.findByClass('hud-top')!;
+
+      hud.update(makeHudState({ phase: 'title' }));
+      expect(topBar.hidden).toBe(true);
+
+      hud.update(makeHudState({ phase: 'victory', stars: 3, score: 5750, collapseRatio: 1 }));
+      expect(topBar.hidden).toBe(false);
+      root.findByTestId('btn-reset')!.dispatchEvent(new MockEvent('click'));
+      expect(callbacks.onReset).toHaveBeenCalledTimes(1);
+
+      root.findByTestId('btn-stages')!.dispatchEvent(new MockEvent('click'));
+      expect(hud.isStageSelectOpen()).toBe(true);
+      expect(root.findByTestId('modal-stages')!.hidden).toBe(false);
+
+      hud.dispose();
+    });
+
+    it('T5-B-04: renders stage names via textContent without writing innerHTML and sanitizes non-finite collapseRatio/collapseThreshold without DOM thrashing', () => {
+      const doc = new MockDocument();
+      const root = doc.createElement('div');
+      const callbacks: HudCallbacks = {
+        onUserGesture: vi.fn(),
+        onPlay: vi.fn(),
+        onReset: vi.fn(),
+        onToggleMute: vi.fn(),
+        onSelectOrdnance: vi.fn(),
+        onDetonate: vi.fn(),
+        onSelectStage: vi.fn(),
+        onSelectEndless: vi.fn(),
+        onNextStage: vi.fn(),
+        onReplay: vi.fn(),
+        onRetry: vi.fn(),
+        onModalToggle: vi.fn(),
+      };
+      const hud = new HudManager(root as unknown as HTMLElement, callbacks);
+      const xssPayload = '<img src=x onerror=alert(1)>';
+      const stageBtn1 = root.findByTestId('stage-btn-1')!;
+      let innerHtmlWrites = 0;
+      let innerHtmlBacking = stageBtn1.innerHTML;
+      Object.defineProperty(stageBtn1, 'innerHTML', {
+        configurable: true,
+        get: () => innerHtmlBacking,
+        set: (v: string) => {
+          innerHtmlWrites++;
+          innerHtmlBacking = v;
+        },
+      });
+
+      const stages = makeHudState().stages.map((s, idx) =>
+        idx === 0 ? { ...s, name: xssPayload, bestStars: Number.NaN } : s,
+      );
+      hud.update(
+        makeHudState({
+          stages,
+          collapseRatio: Number.NaN,
+          collapseThreshold: Number.NaN,
+        }),
+      );
+
+      // Zero innerHTML writes on stage item buttons; markup rendered literally in name span textContent
+      expect(innerHtmlWrites).toBe(0);
+      expect(stageBtn1.findByClass('hud-stage-item-name')!.textContent).toBe(xssPayload);
+      expect(stageBtn1.findByClass('hud-stage-item-stars')!.textContent).toBe('☆☆☆');
+
+      // Non-finite collapseRatio sanitizes to 0% and threshold to 80% with stable dirty-checking (0 DOM thrash)
+      const collapsePctEl = root.findByClass('hud-collapse-pct')!;
+      const collapseFillEl = root.findByClass('hud-collapse-fill')!;
+      const thresholdEl = root.findByClass('hud-collapse-threshold')!;
+      expect(collapsePctEl.textContent).toBe('0%');
+      expect(collapseFillEl.style.width).toBe('0%');
+      expect(thresholdEl.style.left).toBe('80%');
+
+      let pctWrites = 0;
+      let pctBacking = collapsePctEl.textContent;
+      Object.defineProperty(collapsePctEl, 'textContent', {
+        configurable: true,
+        get: () => pctBacking,
+        set: (v: string) => {
+          pctWrites++;
+          pctBacking = v;
+        },
+      });
+
+      // Repeated updates with NaN / Infinity / -Infinity must NOT thrash DOM
+      hud.update(makeHudState({ stages, collapseRatio: Number.NaN, collapseThreshold: Number.NaN }));
+      hud.update(makeHudState({ stages, collapseRatio: Number.POSITIVE_INFINITY }));
+      hud.update(makeHudState({ stages, collapseRatio: Number.NEGATIVE_INFINITY }));
+      expect(pctWrites).toBe(0);
+      expect(collapsePctEl.textContent).toBe('0%');
+
+      hud.dispose();
+    });
+
+    it('T5-C2B-03: sanitizes non-finite stageIndex, totalStages, shotsRemaining, score, stars, endlessBestScore, and stage summaries with zero DOM thrashing', () => {
+      const doc = new MockDocument();
+      const root = doc.createElement('div');
+      const callbacks: HudCallbacks = {
+        onUserGesture: vi.fn(),
+        onPlay: vi.fn(),
+        onReset: vi.fn(),
+        onToggleMute: vi.fn(),
+        onSelectOrdnance: vi.fn(),
+        onDetonate: vi.fn(),
+        onSelectStage: vi.fn(),
+        onSelectEndless: vi.fn(),
+        onNextStage: vi.fn(),
+        onReplay: vi.fn(),
+        onRetry: vi.fn(),
+        onModalToggle: vi.fn(),
+      };
+      const hud = new HudManager(root as unknown as HTMLElement, callbacks);
+
+      const nanStages = makeHudState().stages.map((s, idx) =>
+        idx === 0 ? { ...s, id: Number.NaN, bestStars: Number.POSITIVE_INFINITY } : s,
+      );
+      const nanState = makeHudState({
+        phase: 'victory',
+        stageIndex: Number.NaN,
+        totalStages: Number.NaN,
+        shotsRemaining: Number.NaN,
+        score: Number.NaN,
+        stars: Number.NaN,
+        endlessBestScore: Number.NaN,
+        stages: nanStages,
+      });
+
+      hud.update(nanState);
+
+      const stageText = root.findByClass('hud-stage-text')!;
+      const shotsPill = root.findByTestId('hud-shots')!;
+      const scorePill = root.findByTestId('hud-score')!;
+      const victoryScore = root.findByTestId('victory-score')!;
+      const victoryStars = root.findByTestId('victory-stars')!;
+      const endlessBest = root.findByTestId('btn-endless')!.children[1]!;
+      const stageBtn1 = root.findByTestId('stage-btn-1')!;
+      const stage1IdSpan = stageBtn1.children[0]!.children[0]!;
+      const stage1StarsSpan = stageBtn1.findByClass('hud-stage-item-stars')!;
+
+      expect(stageText.textContent).toBe('1 · Watchtower');
+      expect(shotsPill.textContent).toBe('Shots 0');
+      expect(scorePill.textContent).toBe('0 · ★0');
+      expect(victoryScore.textContent).toBe('Score 0');
+      expect(victoryStars.textContent).toBe('☆☆☆');
+      expect(endlessBest.textContent).toBe('Best 0');
+      expect(stage1IdSpan.textContent).toBe('#1');
+      expect(stage1StarsSpan.textContent).toBe('☆☆☆');
+
+      // Watch textContent writes across repeated identical NaN & ±Infinity updates -> 0 redundant writes
+      const watched = [stageText, shotsPill, scorePill, victoryScore, victoryStars, endlessBest];
+      let redundantWrites = 0;
+      for (const el of watched) {
+        let backing = el.textContent;
+        Object.defineProperty(el, 'textContent', {
+          configurable: true,
+          get: () => backing,
+          set: (v: string) => {
+            redundantWrites++;
+            backing = v;
+          },
+        });
+      }
+
+      for (let i = 0; i < 5; i++) {
+        hud.update(nanState);
+      }
+      hud.update(
+        makeHudState({
+          phase: 'victory',
+          stageIndex: Number.POSITIVE_INFINITY,
+          totalStages: Number.NEGATIVE_INFINITY,
+          shotsRemaining: Number.NEGATIVE_INFINITY,
+          score: Number.POSITIVE_INFINITY,
+          stars: Number.NEGATIVE_INFINITY,
+          endlessBestScore: Number.POSITIVE_INFINITY,
+          stages: nanStages,
+        }),
+      );
+      expect(redundantWrites).toBe(0);
+      for (const el of watched) {
+        expect(el.textContent).not.toContain('NaN');
+        expect(el.textContent).not.toContain('Infinity');
+      }
+
+      hud.dispose();
+    });
   });
 
   describe('Surgical M1 §6 regression tests (InputManager, GameLoop, CameraRig)', () => {
@@ -1092,6 +1525,7 @@ describe('F16 — Scoring, Ballistic Aim, GameController, HUD & M1 Parity Regres
       });
 
       const onOrbitDelta = vi.fn();
+      const onOrbitEnd = vi.fn();
       const onAimStart = vi.fn();
       const onLaunch = vi.fn();
       const onMuteKey = vi.fn();
@@ -1100,6 +1534,7 @@ describe('F16 — Scoring, Ballistic Aim, GameController, HUD & M1 Parity Regres
       try {
         const input = new InputManager(mockCanvas as unknown as HTMLCanvasElement, {
           onOrbitDelta,
+          onOrbitEnd,
           onAimStart,
           onLaunch,
           onMuteKey,
@@ -1122,7 +1557,16 @@ describe('F16 — Scoring, Ballistic Aim, GameController, HUD & M1 Parity Regres
         dispatchCanvas('pointermove', { pointerId: 1, pointerType: 'mouse', button: 0, clientX: 280, clientY: 260 });
         dispatchCanvas('pointerup', { pointerId: 1, pointerType: 'mouse', button: 0, clientX: 280, clientY: 260 });
         expect(onOrbitDelta).toHaveBeenCalled();
+        expect(onOrbitEnd).toHaveBeenCalledTimes(1);
         expect(onAimStart).not.toHaveBeenCalled();
+
+        // Keyboard orbit release triggers onOrbitEnd once all orbit keys are released
+        dispatchWin('keydown', { code: 'ArrowRight', repeat: false, target: null, preventDefault: vi.fn() });
+        dispatchWin('keydown', { code: 'KeyD', repeat: false, target: null, preventDefault: vi.fn() });
+        dispatchWin('keyup', { code: 'ArrowRight' });
+        expect(onOrbitEnd).toHaveBeenCalledTimes(1);
+        dispatchWin('keyup', { code: 'KeyD' });
+        expect(onOrbitEnd).toHaveBeenCalledTimes(2);
 
         // Lower 38% left-mouse drag (y=640 >= 541.88) -> SLINGSHOT launch
         dispatchCanvas('pointerdown', { pointerId: 2, pointerType: 'mouse', button: 0, clientX: 200, clientY: 640 });
@@ -1198,6 +1642,1776 @@ describe('F16 — Scoring, Ballistic Aim, GameController, HUD & M1 Parity Regres
 
       const singleFrameStep = before.distanceTo(after);
       expect(singleFrameStep).toBeLessThan(0.5);
+    });
+
+    it('CameraRig snaps Collapse Cam blend, focus, and trauma to zero on stage load/reset so getLaunchOrigin matches baseline', () => {
+      const rig = new CameraRig(402, 874);
+      rig.setFraming(6.2, 23, true);
+      rig.resetOrbit(0.42, 0.28, true);
+      const baselineOrigin = rig.getLaunchOrigin().clone();
+      const baselineDist = rig.getEffectiveDistance();
+
+      // Simulate active Collapse Cam zoom + displaced debris focus + impact trauma
+      rig.setCollapseCam(true, { x: 4.5, y: 2.0, z: -3.5 });
+      rig.addTrauma(0.8);
+      for (let i = 0; i < 40; i++) {
+        rig.update(0.016);
+      }
+      expect(rig.getEffectiveDistance()).toBeGreaterThan(baselineDist * 1.1);
+      expect(rig.getLaunchOrigin().distanceTo(baselineOrigin)).toBeGreaterThan(1.0);
+
+      // Snap-resetting Collapse Cam & orbit must restore exact launch origin & zero trauma immediately
+      rig.setCollapseCam(false, undefined, true);
+      rig.setFraming(6.2, 23, true);
+      rig.resetOrbit(0.42, 0.28, true);
+      expect(rig.getTrauma()).toBe(0);
+      expect(rig.getEffectiveDistance()).toBeCloseTo(baselineDist, 5);
+      expect(rig.getLaunchOrigin().distanceTo(baselineOrigin)).toBeLessThan(1e-4);
+    });
+
+    it('GameController clears stale toasts, snaps Collapse Cam, and flushes post-boot renders on reset and aim cancel', () => {
+      const h = createControllerHarness();
+      h.controller.renderInitialFrame();
+      h.controller.startGame();
+
+      vi.mocked(h.sceneManager.render).mockClear();
+      vi.mocked(h.hud.clearToast!).mockClear();
+      vi.mocked(h.cameraRig.setCollapseCam).mockClear();
+
+      // Stage reset flushes render immediately, clears stale toast, and snaps Collapse Cam
+      h.controller.resetStage();
+      expect(h.hud.clearToast).toHaveBeenCalledTimes(1);
+      expect(h.cameraRig.setCollapseCam).toHaveBeenCalledWith(false, undefined, true);
+      expect(h.sceneManager.render).toHaveBeenCalledWith(0);
+
+      // Aim preview appear & cancel transitions flush immediate renders (not on repeated move ticks)
+      const busySpy = vi.fn((_urgent?: boolean) => false);
+      h.sceneManager.isGpuBusy = busySpy;
+      vi.mocked(h.sceneManager.render).mockClear();
+      h.getInputCallbacks().onAimMove?.(makeAim({ power: 0.75 }));
+      expect(h.sceneManager.render).toHaveBeenCalledTimes(1);
+      h.getInputCallbacks().onAimMove?.(makeAim({ power: 0.8 }));
+      expect(h.sceneManager.render).toHaveBeenCalledTimes(1);
+      h.getLoopCallbacks().onRender(0.5, 0.016, 0.05);
+      expect(busySpy).toHaveBeenLastCalledWith(true);
+      expect(h.sceneManager.render).toHaveBeenCalledTimes(2);
+      h.getInputCallbacks().onAimCancel?.();
+      expect(h.sceneManager.render).toHaveBeenCalledTimes(3);
+
+      // Orbit input passes urgent=true to isGpuBusy during the 350ms damping window, then false
+      h.getInputCallbacks().onOrbitDelta?.(0.3, 0);
+      h.getLoopCallbacks().onRender(0.5, 0.05, 0.1);
+      expect(busySpy).toHaveBeenLastCalledWith(true);
+      for (let i = 0; i < 8; i++) {
+        h.getLoopCallbacks().onRender(0.5, 0.05, 0.15 + i * 0.05);
+      }
+      expect(busySpy).toHaveBeenLastCalledWith(false);
+    });
+
+    it('GameController preserves orbitRenderUrgentSec across GPU-busy skipped frames and keeps urgent=true while camera yaw/pitch differ from last rendered pose', () => {
+      const h = createControllerHarness();
+      let currentYaw = 0.42;
+      let currentPitch = 0.28;
+      let targetYaw = 0.42;
+      h.cameraRig.getYaw = vi.fn(() => currentYaw);
+      h.cameraRig.getPitch = vi.fn(() => currentPitch);
+      vi.mocked(h.cameraRig.orbitByDelta).mockImplementation((dx) => {
+        targetYaw -= dx;
+      });
+      vi.mocked(h.cameraRig.update).mockImplementation((dt) => {
+        if (dt > 0) {
+          const damp = 1 - Math.exp(-10 * dt);
+          currentYaw += (targetYaw - currentYaw) * damp;
+        }
+      });
+
+      h.controller.renderInitialFrame();
+      h.controller.startGame();
+
+      let gpuBusy = true;
+      const busyCalls: boolean[] = [];
+      h.sceneManager.isGpuBusy = vi.fn((urgent = false) => {
+        busyCalls.push(urgent);
+        return gpuBusy;
+      });
+      vi.mocked(h.sceneManager.render).mockClear();
+
+      // Trigger orbit drag while GPU is busy for > 0.5s (exceeding the 0.35s urgent window)
+      h.getInputCallbacks().onOrbitDelta?.(-1.2, 0);
+      for (let i = 0; i < 10; i++) {
+        h.getLoopCallbacks().onRender(0.5, 0.06, 0.1 + i * 0.06);
+      }
+      // Every skipped GPU-busy tick must still pass urgent=true without draining orbitRenderUrgentSec
+      expect(busyCalls).toHaveLength(10);
+      expect(busyCalls.every((v) => v === true)).toBe(true);
+      expect(h.sceneManager.render).not.toHaveBeenCalled();
+
+      // GPU clears -> immediately renders updated yaw pose
+      gpuBusy = false;
+      h.getLoopCallbacks().onRender(0.5, 0.06, 0.7);
+      expect(busyCalls[busyCalls.length - 1]).toBe(true);
+      expect(h.sceneManager.render).toHaveBeenCalledTimes(1);
+
+      // Even after orbitRenderUrgentSec finishes draining on rendered frames, if yaw/pitch
+      // diverge from the last rendered pose (> 0.004 rad), handleRender stays urgent=true
+      for (let i = 0; i < 8; i++) {
+        h.getLoopCallbacks().onRender(0.5, 0.05, 0.75 + i * 0.05);
+      }
+      // Now camera has fully settled (|currentYaw - lastRenderedYaw| <= 0.004) and urgent window drained
+      currentYaw = targetYaw;
+      h.getLoopCallbacks().onRender(0.5, 0.05, 1.2);
+      h.getLoopCallbacks().onRender(0.5, 0.05, 1.25);
+      expect(busyCalls[busyCalls.length - 1]).toBe(false);
+
+      // A tiny residual damping step (> 0.004 rad) immediately re-asserts urgent=true until rendered
+      currentPitch = 0.32;
+      h.getLoopCallbacks().onRender(0.5, 0.016, 1.27);
+      expect(busyCalls[busyCalls.length - 1]).toBe(true);
+      h.getLoopCallbacks().onRender(0.5, 0.016, 1.29);
+      expect(busyCalls[busyCalls.length - 1]).toBe(false);
+
+      // onOrbitEnd stays asynchronous on hardware GPUs, and flushes settled pose on software profiles
+      vi.mocked(h.sceneManager.render).mockClear();
+      h.sceneManager.isSoftwareProfileActive = vi.fn(() => false);
+      h.getInputCallbacks().onOrbitEnd?.();
+      expect(h.sceneManager.render).not.toHaveBeenCalled();
+
+      h.sceneManager.isSoftwareProfileActive = vi.fn(() => true);
+      h.getInputCallbacks().onOrbitEnd?.();
+      expect(h.sceneManager.render).toHaveBeenCalledWith(0);
+    });
+
+    it('GameController resolves stalled software-renderer turns via wall-clock fallback', () => {
+      let nowMs = 10_000;
+      const nowSpy = vi.spyOn(performance, 'now').mockImplementation(() => nowMs);
+      try {
+        const h = createControllerHarness();
+        h.sceneManager.isSoftwareProfileActive = vi.fn(() => true);
+        const debug = h.controller.getDebugApi();
+        debug.loadStage(0);
+
+        h.getInputCallbacks().onLaunch?.(makeAim({ power: 0.78 }));
+        expect(debug.getState().phase).toBe('simulating');
+
+        // Projectile retired, collapse settled at 0.585, buoyant debris still active (allSettled=false)
+        h.setNextStepOutput({
+          collapseRatio: 0.585,
+          projectilePoses: [],
+          activeBodiesCount: 15,
+          allSettled: false,
+          impacts: [],
+          splashes: [],
+          fractures: [],
+          explosions: [],
+        });
+        h.getLoopCallbacks().onFixedStep(FIXED_DT, 0.5);
+
+        // Simulate low-FPS WebKit where 5s of wall time yields only ~1.3s of clamped realDt
+        for (let i = 0; i < 26; i++) {
+          nowMs += 200;
+          h.getLoopCallbacks().onRender(0.5, 0.05, 0.5 + i * 0.05);
+        }
+
+        expect(debug.getState().phase).toBe('aiming');
+      } finally {
+        nowSpy.mockRestore();
+      }
+    });
+
+    it('GameController does not prematurely cut off an active 60Hz hardware collapse before natural settle or sim cap', () => {
+      let nowMs = 20_000;
+      const nowSpy = vi.spyOn(performance, 'now').mockImplementation(() => nowMs);
+      try {
+        const h = createControllerHarness();
+        h.sceneManager.isSoftwareProfileActive = vi.fn(() => false);
+        const debug = h.controller.getDebugApi();
+        debug.loadStage(0);
+
+        const stepDt = 1 / 60;
+        const stepWallMs = 16.7;
+
+        // 1. Mid-stage shot (shotsRemaining > 0): actively progressing collapse stays in 'simulating' past 1.5s/2.2s/4.5s
+        h.getInputCallbacks().onLaunch?.(makeAim({ power: 0.82 }));
+        expect(debug.getState().phase).toBe('simulating');
+        expect(debug.getState().shotsRemaining).toBeGreaterThan(0);
+
+        let simTime = 0;
+        let ratio = 0.08;
+        for (let frame = 1; frame <= 330; frame++) {
+          // Every 0.5s (30 frames), advance collapseRatio by +0.02 so collapseQuiet stays false
+          if (frame % 30 === 1) {
+            ratio = Math.min(0.72, ratio + 0.02);
+            h.setNextStepOutput({
+              collapseRatio: ratio,
+              projectilePoses: [],
+              activeBodiesCount: 22,
+              allSettled: false,
+              impacts: [],
+              splashes: [],
+              fractures: [],
+              explosions: [],
+            });
+            h.getLoopCallbacks().onFixedStep(FIXED_DT, simTime);
+          }
+          nowMs += stepWallMs;
+          simTime += stepDt;
+          h.getLoopCallbacks().onRender(0.5, stepDt, simTime);
+
+          if (frame === 96 || frame === 150 || frame === 276 || frame === 330) {
+            expect(debug.getState().phase).toBe('simulating');
+          }
+        }
+
+        // Advance past the 6.5s natural sim cap -> transitions cleanly to 'aiming'
+        for (let frame = 0; frame < 70; frame++) {
+          nowMs += stepWallMs;
+          simTime += stepDt;
+          h.getLoopCallbacks().onRender(0.5, stepDt, simTime);
+        }
+        expect(debug.getState().phase).toBe('aiming');
+
+        // 2. Final shot (shotsRemaining === 0): actively progressing collapse does NOT prematurely declare 'defeat' before 7.5s cap
+        while (debug.getState().shotsRemaining > 1) {
+          h.getInputCallbacks().onLaunch?.(makeAim({ power: 0.6 }));
+          h.setNextStepOutput({
+            collapseRatio: ratio,
+            projectilePoses: [],
+            activeBodiesCount: 0,
+            allSettled: true,
+            impacts: [],
+            splashes: [],
+            fractures: [],
+            explosions: [],
+          });
+          h.getLoopCallbacks().onFixedStep(FIXED_DT, simTime);
+          nowMs += stepWallMs;
+          simTime += stepDt;
+          h.getLoopCallbacks().onRender(0.5, stepDt, simTime);
+          expect(debug.getState().phase).toBe('aiming');
+        }
+
+        h.getInputCallbacks().onLaunch?.(makeAim({ power: 0.82 }));
+        expect(debug.getState().phase).toBe('simulating');
+        expect(debug.getState().shotsRemaining).toBe(0);
+
+        let finalRatio = ratio;
+        for (let frame = 1; frame <= 420; frame++) {
+          // 420 frames = 7.0s of active collapse on final shot
+          if (frame % 30 === 1) {
+            finalRatio = Math.min(0.76, finalRatio + 0.006);
+            h.setNextStepOutput({
+              collapseRatio: finalRatio,
+              projectilePoses: [],
+              activeBodiesCount: 14,
+              allSettled: false,
+              impacts: [],
+              splashes: [],
+              fractures: [],
+              explosions: [],
+            });
+            h.getLoopCallbacks().onFixedStep(FIXED_DT, simTime);
+          }
+          nowMs += stepWallMs;
+          simTime += stepDt;
+          h.getLoopCallbacks().onRender(0.5, stepDt, simTime);
+
+          if (frame === 126 || frame === 270 || frame === 420) {
+            expect(debug.getState().phase).toBe('simulating');
+          }
+        }
+
+        // Advance past the 7.5s final-shot sim cap -> transitions cleanly to 'defeat'
+        for (let frame = 0; frame < 40; frame++) {
+          nowMs += stepWallMs;
+          simTime += stepDt;
+          h.getLoopCallbacks().onRender(0.5, stepDt, simTime);
+        }
+        expect(debug.getState().phase).toBe('defeat');
+      } finally {
+        nowSpy.mockRestore();
+      }
+    });
+
+    it('GameController excludes document.hidden and webglcontextlost pause intervals from wall-clock fallback on final shot', () => {
+      let nowMs = 30_000;
+      const nowSpy = vi.spyOn(performance, 'now').mockImplementation(() => nowMs);
+      try {
+        const h = createControllerHarness();
+        h.sceneManager.isSoftwareProfileActive = vi.fn(() => false);
+        const debug = h.controller.getDebugApi();
+        debug.loadStage(0);
+
+        const stepDt = 1 / 60;
+        const stepWallMs = 16.7;
+        let simTime = 0;
+
+        // Exhaust shots down to the final shot
+        while (debug.getState().shotsRemaining > 1) {
+          h.getInputCallbacks().onLaunch?.(makeAim({ power: 0.6 }));
+          h.setNextStepOutput({
+            collapseRatio: 0.2,
+            projectilePoses: [],
+            activeBodiesCount: 0,
+            allSettled: true,
+            impacts: [],
+            splashes: [],
+            fractures: [],
+            explosions: [],
+          });
+          h.getLoopCallbacks().onFixedStep(FIXED_DT, simTime);
+          nowMs += stepWallMs;
+          simTime += stepDt;
+          h.getLoopCallbacks().onRender(0.5, stepDt, simTime);
+          expect(debug.getState().phase).toBe('aiming');
+        }
+
+        // Fire final shot (shotsRemaining === 0)
+        h.getInputCallbacks().onLaunch?.(makeAim({ power: 0.85 }));
+        expect(debug.getState().phase).toBe('simulating');
+        expect(debug.getState().shotsRemaining).toBe(0);
+
+        // Advance to shotSimElapsedSec = 2.1s (126 frames @ 60Hz) during active collapse
+        let ratio = 0.22;
+        for (let frame = 1; frame <= 126; frame++) {
+          if (frame % 25 === 1) {
+            ratio += 0.04;
+            h.setNextStepOutput({
+              collapseRatio: ratio,
+              projectilePoses: [],
+              activeBodiesCount: 18,
+              allSettled: false,
+              impacts: [],
+              splashes: [],
+              fractures: [],
+              explosions: [],
+            });
+            h.getLoopCallbacks().onFixedStep(FIXED_DT, simTime);
+          }
+          nowMs += stepWallMs;
+          simTime += stepDt;
+          h.getLoopCallbacks().onRender(0.5, stepDt, simTime);
+        }
+        expect(debug.getState().phase).toBe('simulating');
+
+        // 1. Pause via document.hidden for 10,000ms, then resume and step a frame
+        h.getLoopCallbacks().onVisibilityChange?.(true);
+        nowMs += 10_000;
+        h.getLoopCallbacks().onVisibilityChange?.(false);
+        nowMs += stepWallMs;
+        simTime += stepDt;
+        h.getLoopCallbacks().onRender(0.5, stepDt, simTime);
+        expect(debug.getState().phase).toBe('simulating');
+
+        // 2. Pause via webglcontextlost for 10,000ms, then restore and step a frame
+        h.controller.handleContextLost();
+        nowMs += 10_000;
+        h.controller.handleContextRestored();
+        nowMs += stepWallMs;
+        simTime += stepDt;
+        h.getLoopCallbacks().onRender(0.5, stepDt, simTime);
+        expect(debug.getState().phase).toBe('simulating');
+
+        // 3. Overlapping pause: hidden -> +5s -> contextLost -> +5s -> visible -> +5s -> contextRestored
+        h.getLoopCallbacks().onVisibilityChange?.(true);
+        nowMs += 5_000;
+        h.controller.handleContextLost();
+        nowMs += 5_000;
+        h.getLoopCallbacks().onVisibilityChange?.(false);
+        nowMs += 5_000;
+        h.controller.handleContextRestored();
+        nowMs += stepWallMs;
+        simTime += stepDt;
+        h.getLoopCallbacks().onRender(0.5, stepDt, simTime);
+        expect(debug.getState().phase).toBe('simulating');
+
+        // 4. Subsequent collapse reaching threshold still awards victory rather than bogus defeat
+        h.setNextStepOutput({
+          collapseRatio: 0.96,
+          projectilePoses: [],
+          activeBodiesCount: 0,
+          allSettled: true,
+          impacts: [],
+          splashes: [],
+          fractures: [],
+          explosions: [],
+        });
+        h.getLoopCallbacks().onFixedStep(FIXED_DT, simTime);
+        nowMs += stepWallMs;
+        simTime += stepDt;
+        h.getLoopCallbacks().onRender(0.5, stepDt, simTime);
+        expect(debug.getState().phase).toBe('victory');
+      } finally {
+        nowSpy.mockRestore();
+      }
+    });
+
+    it('HudManager.clearToast hides active toast immediately and cancels pending timeout', () => {
+      vi.useFakeTimers();
+      try {
+        const doc = new MockDocument();
+        const root = doc.createElement('div');
+        const hud = new HudManager(root as unknown as HTMLElement, {
+          onPlay: vi.fn(),
+          onReset: vi.fn(),
+          onToggleMute: vi.fn(),
+          onSelectOrdnance: vi.fn(),
+          onDetonate: vi.fn(),
+          onSelectStage: vi.fn(),
+          onSelectEndless: vi.fn(),
+          onNextStage: vi.fn(),
+          onReplay: vi.fn(),
+          onRetry: vi.fn(),
+        });
+        const toast = root.findByTestId('hud-toast')!;
+        hud.showToast('One-Shot Domino', 500);
+        expect(toast.hidden).toBe(false);
+        expect(toast.textContent).toBe('One-Shot Domino');
+
+        hud.clearToast();
+        expect(toast.hidden).toBe(true);
+        expect(toast.textContent).toBe('');
+
+        // Confirm the original 500ms setTimeout was cancelled and cannot hide a subsequent toast
+        hud.showToast('Second Toast', 2000);
+        vi.advanceTimersByTime(600);
+        expect(toast.hidden).toBe(false);
+        expect(toast.textContent).toBe('Second Toast');
+
+        vi.advanceTimersByTime(1500);
+        expect(toast.hidden).toBe(true);
+        hud.dispose();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('flushes a post-resize frame immediately on changed viewport dimensions, ignores no-op setViewport, and flushes dirty resize immediately on visibility resume even behind a busy software fence', () => {
+      const h = createControllerHarness();
+      h.controller.renderInitialFrame();
+      h.controller.startGame();
+
+      const busyCalls: boolean[] = [];
+      let blockUrgentFence = false;
+      h.sceneManager.isGpuBusy = vi.fn((urgent = false) => {
+        busyCalls.push(urgent);
+        // Simulate active pre-resize GPU fence / idle breathing gap
+        return blockUrgentFence ? true : !urgent;
+      });
+      vi.mocked(h.sceneManager.render).mockClear();
+
+      // Steady frame without resize -> idle (urgent = false) skipped during breathing gap
+      h.getLoopCallbacks().onRender(0.5, 0.016, 1.0);
+      expect(busyCalls).toEqual([false]);
+      expect(h.sceneManager.render).not.toHaveBeenCalled();
+
+      // No-op setViewport with identical dimensions/dpr does not trigger a render
+      h.controller.setViewport({ width: 402, height: 874, dpr: 2 });
+      expect(h.sceneManager.render).not.toHaveBeenCalled();
+      h.getLoopCallbacks().onRender(0.5, 0.016, 1.016);
+      expect(busyCalls).toEqual([false, false]);
+      expect(h.sceneManager.render).not.toHaveBeenCalled();
+
+      // Genuine active viewport resize (402x874 -> 402x720) immediately flushes the cleared backbuffer
+      h.controller.setViewport({ width: 402, height: 720, dpr: 1 });
+      expect(h.sceneManager.render).toHaveBeenCalledTimes(1);
+      expect(h.sceneManager.render).toHaveBeenLastCalledWith(0);
+
+      // Resize while hidden defers repaint while hidden, then flushes render(0) immediately on resume
+      // even when isGpuBusy(true) returns true (UNSIGNALED pre-hide SwiftShader fence)
+      blockUrgentFence = true;
+      h.getLoopCallbacks().onVisibilityChange?.(true);
+      h.controller.setViewport({ width: 874, height: 402, dpr: 1 });
+      expect(h.sceneManager.render).toHaveBeenCalledTimes(1);
+
+      h.getLoopCallbacks().onVisibilityChange?.(false);
+      expect(h.sceneManager.render).toHaveBeenCalledTimes(2);
+      expect(h.sceneManager.render).toHaveBeenLastCalledWith(0);
+
+      // renderDirty and cameraPoseDirty were cleared by the resume flush -> next steady rAF is non-urgent
+      h.getLoopCallbacks().onRender(0.5, 0.016, 1.032);
+      expect(busyCalls).toEqual([false, false, false]);
+      expect(h.sceneManager.render).toHaveBeenCalledTimes(2);
+    });
+
+    it('cancels active slingshot drag and blocks launches during webglcontextlost and hidden visibilitychange, re-enabling on resume', () => {
+      const h = createControllerHarness();
+      h.controller.renderInitialFrame();
+      h.controller.startGame();
+      const debug = h.controller.getDebugApi();
+
+      const aim = {
+        startX: 201,
+        startY: 640,
+        currentX: 201,
+        currentY: 755,
+        aimX: 0,
+        aimY: 0.82,
+        power: 0.8,
+        ndcX: 0,
+        ndcY: -0.7,
+      };
+
+      // Begin drag -> context loss must cancel preview, disable aiming, and block release launch
+      h.getInputCallbacks().onAimMove?.(aim);
+      vi.mocked(h.vfx.updateTrajectoryPreview).mockClear();
+      vi.mocked(h.sceneManager.render).mockClear();
+      h.controller.handleContextLost();
+      expect(h.vfx.updateTrajectoryPreview).toHaveBeenCalledWith([], null, false);
+      expect(h.input.setAimingEnabled).toHaveBeenLastCalledWith(false);
+      expect(h.sceneManager.render).not.toHaveBeenCalled();
+
+      h.getInputCallbacks().onLaunch?.(aim);
+      expect(debug.getState().shotsUsed).toBe(0);
+      expect(debug.getState().phase).toBe('aiming');
+
+      h.controller.handleContextRestored();
+      expect(h.input.setAimingEnabled).toHaveBeenLastCalledWith(true);
+
+      // Hidden tab must also cancel preview, disable aiming, and block release launch until visible
+      h.getInputCallbacks().onAimMove?.(aim);
+      vi.mocked(h.vfx.updateTrajectoryPreview).mockClear();
+      vi.mocked(h.sceneManager.render).mockClear();
+      h.getLoopCallbacks().onVisibilityChange?.(true);
+      expect(h.vfx.updateTrajectoryPreview).toHaveBeenCalledWith([], null, false);
+      expect(h.input.setAimingEnabled).toHaveBeenLastCalledWith(false);
+      expect(h.sceneManager.render).not.toHaveBeenCalled();
+
+      h.getInputCallbacks().onLaunch?.(aim);
+      expect(debug.getState().shotsUsed).toBe(0);
+
+      h.getLoopCallbacks().onVisibilityChange?.(false);
+      expect(h.input.setAimingEnabled).toHaveBeenLastCalledWith(true);
+    });
+
+    it('advances shotSimElapsedSec in scaled physics time during Collapse Cam slow-mo and hitstop rather than realDt', () => {
+      let nowMs = 50_000;
+      const nowSpy = vi.spyOn(performance, 'now').mockImplementation(() => nowMs);
+      try {
+        const h = createControllerHarness();
+        const debug = h.controller.getDebugApi();
+        debug.loadStage(0);
+
+        h.getInputCallbacks().onLaunch?.(makeAim({ power: 0.78 }));
+        expect(debug.getState().phase).toBe('simulating');
+
+        // Trigger Collapse Cam (0.45x slow-mo + 30ms hitstop) with settled partial collapse (0.20)
+        h.setNextStepOutput({
+          collapseRatio: 0.2,
+          projectilePoses: [],
+          activeBodiesCount: 10,
+          allSettled: false,
+          impacts: [],
+          splashes: [],
+          fractures: [
+            { position: { x: 0, y: 4, z: 0 }, material: 'brass', intensity: 1.0 },
+            { position: { x: -1, y: 4, z: 0 }, material: 'limestone', intensity: 0.9 },
+            { position: { x: 1, y: 4, z: 0 }, material: 'limestone', intensity: 0.9 },
+          ],
+          explosions: [],
+        });
+        h.getLoopCallbacks().onFixedStep(FIXED_DT, 0.2);
+        expect(h.gameLoop.getTimeScale()).toBe(COLLAPSE_CAM_TIMESCALE);
+        expect(h.gameLoop.getHitstopRemaining()).toBe(DEFAULT_HITSTOP_SEC);
+
+        // During active hitstop, even many real-time frames must advance 0 sim time -> never exits
+        h.setNextStepOutput({ fractures: [] });
+        for (let i = 0; i < 60; i++) {
+          nowMs += 16.7;
+          h.getLoopCallbacks().onRender(0.5, 0.05, 0.2);
+        }
+        expect(debug.getState().phase).toBe('simulating');
+
+        // Clear hitstop and hold Collapse Cam at 0.45x slow-mo: 1.6s of realDt is only 0.72s of simDt
+        // (plus subsequent ramp-up). After 2.5s realDt total under 0.45x (simDt = 1.125s < 2.2s),
+        // turn must still be in 'simulating' instead of exiting at 2.2s real time!
+        h.clearHitstop();
+        h.gameLoop.setTimeScale(COLLAPSE_CAM_TIMESCALE);
+        let simTime = 0.2;
+        for (let i = 0; i < 50; i++) {
+          // Keep Collapse Cam scale pinned to 0.45x to isolate slow-mo scaling
+          h.gameLoop.setTimeScale(COLLAPSE_CAM_TIMESCALE);
+          nowMs += 50;
+          simTime += 0.05 * COLLAPSE_CAM_TIMESCALE;
+          h.getLoopCallbacks().onRender(0.5, 0.05, simTime);
+        }
+        // 50 * 0.05 = 2.5s realDt, but only 1.125s physics sim time (< 2.2s threshold)
+        expect(debug.getState().phase).toBe('simulating');
+
+        // Once normal 1.0x physics sim time accumulates past 2.2s with quiet collapse -> exits cleanly
+        h.gameLoop.setTimeScale(1.0);
+        for (let i = 0; i < 30; i++) {
+          nowMs += 50;
+          simTime += 0.05;
+          h.getLoopCallbacks().onRender(0.5, 0.05, simTime);
+        }
+        expect(debug.getState().phase).toBe('aiming');
+      } finally {
+        nowSpy.mockRestore();
+      }
+    });
+
+    it('keeps simulating while a struck structure is actively toppling above sea level (both mid-stage and final shot) until blocks cross the collapse datum', () => {
+      let nowMs = 60_000;
+      const nowSpy = vi.spyOn(performance, 'now').mockImplementation(() => nowMs);
+      try {
+        const h = createControllerHarness();
+        h.sceneManager.isSoftwareProfileActive = vi.fn(() => true);
+        const debug = h.controller.getDebugApi();
+        debug.loadStage(0);
+
+        const dynamicBlockId = CAMPAIGN_STAGES[0]!.blocks.find((b) => !b.isStaticFoundation)!.id;
+
+        // 1. Mid-stage shot (shotsRemaining > 0): Watchtower keystone hit -> activeBodiesCount=15, collapseRatio=0.0
+        h.getInputCallbacks().onLaunch?.(makeAim({ power: 0.78 }));
+        expect(debug.getState().phase).toBe('simulating');
+        expect(debug.getState().shotsRemaining).toBeGreaterThan(0);
+
+        h.setNextStepOutput({
+          poses: [
+            {
+              id: dynamicBlockId,
+              position: { x: 0.4, y: 6.2, z: 0 },
+              rotation: { x: 0, y: 0, z: 0.15, w: 0.988 },
+              linearSpeed: 0.85,
+              submergedRatio: 0,
+              sleeping: false,
+              fractured: true,
+            },
+          ],
+          projectilePoses: [],
+          activeBodiesCount: 15,
+          allSettled: false,
+          collapseRatio: 0.0,
+          impacts: [],
+          splashes: [],
+          fractures: [],
+          explosions: [],
+        });
+
+        // Simulate 5.0s wall time / 2.5s sim time of mid-air leaning (past both 2.2s sim and 4.5s wall!)
+        let simTime = 0.5;
+        for (let i = 0; i < 50; i++) {
+          h.getLoopCallbacks().onFixedStep(FIXED_DT, simTime);
+          nowMs += 100;
+          simTime += 0.05;
+          h.getLoopCallbacks().onRender(0.5, 0.05, simTime);
+        }
+        expect(debug.getState().phase).toBe('simulating');
+
+        // Falling blocks finally cross collapse datum and reach victory
+        h.setNextStepOutput({
+          poses: [
+            {
+              id: dynamicBlockId,
+              position: { x: 2.5, y: -1.2, z: 0 },
+              rotation: { x: 0, y: 0, z: 0.7, w: 0.714 },
+              linearSpeed: 3.2,
+              submergedRatio: 0.9,
+              sleeping: false,
+              fractured: true,
+            },
+          ],
+          collapseRatio: 0.96,
+          activeBodiesCount: 15,
+          allSettled: false,
+        });
+        h.getLoopCallbacks().onFixedStep(FIXED_DT, simTime);
+        nowMs += 100;
+        simTime += 0.05;
+        h.getLoopCallbacks().onRender(0.5, 0.05, simTime);
+        expect(debug.getState().phase).toBe('victory');
+
+        // 2. Final shot (shotsRemaining === 0): active toppling at collapseRatio=0.0 must NOT prematurely declare 'defeat'
+        debug.loadStage(0);
+        while (debug.getState().shotsRemaining > 1) {
+          h.getInputCallbacks().onLaunch?.(makeAim({ power: 0.5 }));
+          h.setNextStepOutput({
+            poses: [],
+            projectilePoses: [],
+            activeBodiesCount: 0,
+            allSettled: true,
+            collapseRatio: 0,
+          });
+          h.getLoopCallbacks().onFixedStep(FIXED_DT, simTime);
+          nowMs += 50;
+          simTime += 0.05;
+          h.getLoopCallbacks().onRender(0.5, 0.05, simTime);
+          expect(debug.getState().phase).toBe('aiming');
+        }
+
+        h.getInputCallbacks().onLaunch?.(makeAim({ power: 0.8 }));
+        expect(debug.getState().shotsRemaining).toBe(0);
+        expect(debug.getState().phase).toBe('simulating');
+
+        h.setNextStepOutput({
+          poses: [],
+          projectilePoses: [],
+          activeBodiesCount: 12,
+          allSettled: false,
+          collapseRatio: 0.0,
+        });
+        // Past 4.0s sim AND 6.5s wall (the collapseQuiet defeat thresholds) while still < 7.5s / 10.5s hard cap
+        for (let i = 0; i < 90; i++) {
+          h.getLoopCallbacks().onFixedStep(FIXED_DT, simTime);
+          nowMs += 80; // 7.2s wall time
+          simTime += 0.05; // 4.5s sim time
+          h.getLoopCallbacks().onRender(0.5, 0.05, simTime);
+        }
+        expect(debug.getState().phase).toBe('simulating');
+
+        // Late plunge reaches victory instead of bogus defeat
+        h.setNextStepOutput({ collapseRatio: 0.96, allSettled: false });
+        h.getLoopCallbacks().onFixedStep(FIXED_DT, simTime);
+        nowMs += 50;
+        simTime += 0.05;
+        h.getLoopCallbacks().onRender(0.5, 0.05, simTime);
+        expect(debug.getState().phase).toBe('victory');
+      } finally {
+        nowSpy.mockRestore();
+      }
+    });
+
+    it('still exits promptly on wide ocean misses and post-collapse bobbing buoyant debris', () => {
+      let nowMs = 70_000;
+      const nowSpy = vi.spyOn(performance, 'now').mockImplementation(() => nowMs);
+      try {
+        const h = createControllerHarness();
+        const debug = h.controller.getDebugApi();
+        debug.loadStage(0);
+
+        const dynamicBlockId = CAMPAIGN_STAGES[0]!.blocks.find((b) => !b.isStaticFoundation)!.id;
+
+        // 1. Wide ocean miss (activeBodiesCount === 0, allSettled === true) exits immediately
+        h.getInputCallbacks().onLaunch?.(makeAim({ aimX: -0.95, power: 0.5 }));
+        h.setNextStepOutput({
+          poses: [],
+          projectilePoses: [],
+          activeBodiesCount: 0,
+          allSettled: true,
+          collapseRatio: 0,
+          impacts: [],
+          splashes: [],
+          fractures: [],
+          explosions: [],
+        });
+        h.getLoopCallbacks().onFixedStep(FIXED_DT, 0.5);
+        nowMs += 16.7;
+        h.getLoopCallbacks().onRender(0.5, FIXED_DT, 0.52);
+        expect(debug.getState().phase).toBe('aiming');
+
+        // 2. Post-collapse bobbing buoyant debris (collapseRatio >= 0.05, submergedRatio >= 0.25, allSettled === false)
+        // still exits cleanly via collapseQuiet at ~2.2s sim time without stalling
+        h.getInputCallbacks().onLaunch?.(makeAim({ power: 0.72 }));
+        h.setNextStepOutput({
+          poses: [
+            {
+              id: dynamicBlockId,
+              position: { x: 4.0, y: -0.2, z: 2.0 },
+              rotation: { x: 0, y: 0, z: 0, w: 1 },
+              linearSpeed: 0.9,
+              submergedRatio: 0.65, // bobbing in water, NOT above-water toppling
+              sleeping: false,
+              fractured: true,
+            },
+          ],
+          projectilePoses: [],
+          activeBodiesCount: 5,
+          allSettled: false,
+          collapseRatio: 0.18,
+          impacts: [],
+          splashes: [],
+          fractures: [],
+          explosions: [],
+        });
+        h.getLoopCallbacks().onFixedStep(FIXED_DT, 1.0);
+
+        let simTime = 1.0;
+        for (let i = 0; i < 46; i++) {
+          h.getLoopCallbacks().onFixedStep(FIXED_DT, simTime);
+          nowMs += 50;
+          simTime += 0.05;
+          h.getLoopCallbacks().onRender(0.5, 0.05, simTime);
+        }
+        // 46 * 0.05 = 2.3s sim time >= 2.2s -> exited promptly despite bobbing submerged timber
+        expect(debug.getState().phase).toBe('aiming');
+      } finally {
+        nowSpy.mockRestore();
+      }
+    });
+
+    it('still enforces hard safety ceilings if active above-water bodies jitter forever without settling', () => {
+      let nowMs = 80_000;
+      const nowSpy = vi.spyOn(performance, 'now').mockImplementation(() => nowMs);
+      try {
+        const h = createControllerHarness();
+        const debug = h.controller.getDebugApi();
+        debug.loadStage(0);
+
+        const dynamicBlockId = CAMPAIGN_STAGES[0]!.blocks.find((b) => !b.isStaticFoundation)!.id;
+
+        // 1. Mid-stage shot hard ceiling (6.5s sim time)
+        h.getInputCallbacks().onLaunch?.(makeAim({ power: 0.75 }));
+        h.setNextStepOutput({
+          poses: [
+            {
+              id: dynamicBlockId,
+              position: { x: 0, y: 5, z: 0 },
+              rotation: { x: 0, y: 0, z: 0, w: 1 },
+              linearSpeed: 0.5,
+              submergedRatio: 0,
+              sleeping: false,
+              fractured: false,
+            },
+          ],
+          projectilePoses: [],
+          activeBodiesCount: 8,
+          allSettled: false,
+          collapseRatio: 0,
+          impacts: [],
+          splashes: [],
+          fractures: [],
+          explosions: [],
+        });
+
+        let simTime = 0;
+        for (let i = 0; i < 135; i++) {
+          // 135 * 0.05 = 6.75s sim time >= 6.5s hard ceiling
+          h.getLoopCallbacks().onFixedStep(FIXED_DT, simTime);
+          nowMs += 50;
+          simTime += 0.05;
+          h.getLoopCallbacks().onRender(0.5, 0.05, simTime);
+        }
+        expect(debug.getState().phase).toBe('aiming');
+
+        // 2. Final shot hard wall-clock ceiling (10.5s wall time with slow software-rendered frames)
+        while (debug.getState().shotsRemaining > 1) {
+          h.getInputCallbacks().onLaunch?.(makeAim({ power: 0.5 }));
+          h.setNextStepOutput({
+            poses: [],
+            projectilePoses: [],
+            activeBodiesCount: 0,
+            allSettled: true,
+            collapseRatio: 0,
+          });
+          h.getLoopCallbacks().onFixedStep(FIXED_DT, simTime);
+          nowMs += 50;
+          simTime += 0.05;
+          h.getLoopCallbacks().onRender(0.5, 0.05, simTime);
+        }
+
+        h.getInputCallbacks().onLaunch?.(makeAim({ power: 0.75 }));
+        expect(debug.getState().shotsRemaining).toBe(0);
+        h.setNextStepOutput({
+          poses: [],
+          projectilePoses: [],
+          activeBodiesCount: 8,
+          allSettled: false,
+          collapseRatio: 0,
+        });
+
+        for (let i = 0; i < 55; i++) {
+          // 55 * 200ms = 11.0s wall time >= 10.5s, 55 * 0.05 = 2.75s sim >= 2.0s
+          h.getLoopCallbacks().onFixedStep(FIXED_DT, simTime);
+          nowMs += 200;
+          simTime += 0.05;
+          h.getLoopCallbacks().onRender(0.5, 0.05, simTime);
+        }
+        expect(debug.getState().phase).toBe('defeat');
+      } finally {
+        nowSpy.mockRestore();
+      }
+    });
+
+    it('keeps low-FPS (5 FPS) active pre-collapse topple simulating past 9.0s/10.5s into victory while still enforcing 22.0s/26.0s bounded ceilings', () => {
+      let nowMs = 90_000;
+      const nowSpy = vi.spyOn(performance, 'now').mockImplementation(() => nowMs);
+      try {
+        const h = createControllerHarness();
+        h.sceneManager.isSoftwareProfileActive = vi.fn(() => true);
+        const debug = h.controller.getDebugApi();
+        debug.loadStage(0);
+
+        const dynamicBlockId = CAMPAIGN_STAGES[0]!.blocks.find((b) => !b.isStaticFoundation)!.id;
+        const activeToppleStep = {
+          poses: [
+            {
+              id: dynamicBlockId,
+              position: { x: 0.5, y: 5.5, z: -0.6 },
+              rotation: { x: 0.12, y: 0, z: 0.1, w: 0.987 },
+              linearSpeed: 0.9,
+              submergedRatio: 0,
+              sleeping: false,
+              fractured: true,
+            },
+          ],
+          projectilePoses: [],
+          activeBodiesCount: 15,
+          allSettled: false,
+          collapseRatio: 0.0,
+          impacts: [],
+          splashes: [],
+          fractures: [],
+          explosions: [],
+        };
+
+        // 1. Mid-stage shot at 5 FPS (200ms wall / 0.05s sim per frame): stays simulating past 9.0s & 14.0s wall, then wins on 0.96
+        h.getInputCallbacks().onLaunch?.(makeAim({ power: 0.78 }));
+        expect(debug.getState().shotsRemaining).toBeGreaterThan(0);
+        h.setNextStepOutput(activeToppleStep);
+
+        let simTime = 0;
+        for (let i = 0; i < 72; i++) {
+          // 72 * 200ms = 14.4s wall (> 9.0s), 72 * 0.05 = 3.6s sim (< 6.5s)
+          h.getLoopCallbacks().onFixedStep(FIXED_DT, simTime);
+          nowMs += 200;
+          simTime += 0.05;
+          h.getLoopCallbacks().onRender(0.5, 0.05, simTime);
+        }
+        expect(debug.getState().phase).toBe('simulating');
+
+        h.setNextStepOutput({
+          ...activeToppleStep,
+          collapseRatio: 0.96,
+        });
+        h.getLoopCallbacks().onFixedStep(FIXED_DT, simTime);
+        nowMs += 200;
+        simTime += 0.05;
+        h.getLoopCallbacks().onRender(0.5, 0.05, simTime);
+        expect(debug.getState().phase).toBe('victory');
+
+        // 2. Mid-stage bounded 22.0s absolute ceiling if active topple never crosses collapse datum
+        debug.loadStage(0);
+        h.getInputCallbacks().onLaunch?.(makeAim({ power: 0.78 }));
+        h.setNextStepOutput(activeToppleStep);
+        for (let i = 0; i < 112; i++) {
+          // 112 * 200ms = 22.4s wall (>= 22.0s), 112 * 0.05 = 5.6s sim (< 6.5s)
+          h.getLoopCallbacks().onFixedStep(FIXED_DT, simTime);
+          nowMs += 200;
+          simTime += 0.05;
+          h.getLoopCallbacks().onRender(0.5, 0.05, simTime);
+        }
+        expect(debug.getState().phase).toBe('aiming');
+
+        // 3. Final shot at 5 FPS: stays simulating past 10.5s & 15.0s wall (no bogus defeat), then wins on 0.96
+        debug.loadStage(0);
+        while (debug.getState().shotsRemaining > 1) {
+          h.getInputCallbacks().onLaunch?.(makeAim({ power: 0.5 }));
+          h.setNextStepOutput({
+            poses: [],
+            projectilePoses: [],
+            activeBodiesCount: 0,
+            allSettled: true,
+            collapseRatio: 0,
+          });
+          h.getLoopCallbacks().onFixedStep(FIXED_DT, simTime);
+          nowMs += 50;
+          simTime += 0.05;
+          h.getLoopCallbacks().onRender(0.5, 0.05, simTime);
+        }
+        h.getInputCallbacks().onLaunch?.(makeAim({ power: 0.78 }));
+        expect(debug.getState().shotsRemaining).toBe(0);
+        h.setNextStepOutput(activeToppleStep);
+
+        for (let i = 0; i < 76; i++) {
+          // 76 * 200ms = 15.2s wall (> 10.5s), 76 * 0.05 = 3.8s sim (< 7.5s)
+          h.getLoopCallbacks().onFixedStep(FIXED_DT, simTime);
+          nowMs += 200;
+          simTime += 0.05;
+          h.getLoopCallbacks().onRender(0.5, 0.05, simTime);
+        }
+        expect(debug.getState().phase).toBe('simulating');
+
+        h.setNextStepOutput({
+          ...activeToppleStep,
+          collapseRatio: 0.96,
+        });
+        h.getLoopCallbacks().onFixedStep(FIXED_DT, simTime);
+        nowMs += 200;
+        simTime += 0.05;
+        h.getLoopCallbacks().onRender(0.5, 0.05, simTime);
+        expect(debug.getState().phase).toBe('victory');
+
+        // 4. Final shot bounded 26.0s absolute ceiling if active topple never crosses collapse datum
+        debug.loadStage(0);
+        while (debug.getState().shotsRemaining > 1) {
+          h.getInputCallbacks().onLaunch?.(makeAim({ power: 0.5 }));
+          h.setNextStepOutput({
+            poses: [],
+            projectilePoses: [],
+            activeBodiesCount: 0,
+            allSettled: true,
+            collapseRatio: 0,
+          });
+          h.getLoopCallbacks().onFixedStep(FIXED_DT, simTime);
+          nowMs += 50;
+          simTime += 0.05;
+          h.getLoopCallbacks().onRender(0.5, 0.05, simTime);
+        }
+        h.getInputCallbacks().onLaunch?.(makeAim({ power: 0.78 }));
+        expect(debug.getState().shotsRemaining).toBe(0);
+        h.setNextStepOutput(activeToppleStep);
+
+        for (let i = 0; i < 132; i++) {
+          // 132 * 200ms = 26.4s wall (>= 26.0s), 132 * 0.05 = 6.6s sim (< 7.5s)
+          h.getLoopCallbacks().onFixedStep(FIXED_DT, simTime);
+          nowMs += 200;
+          simTime += 0.05;
+          h.getLoopCallbacks().onRender(0.5, 0.05, simTime);
+        }
+        expect(debug.getState().phase).toBe('defeat');
+      } finally {
+        nowSpy.mockRestore();
+      }
+    });
+
+    it('requires scaled shotSimElapsedSec >= 1.5s before exiting at wallElapsedSec >= 9.0s during Collapse Cam slow-mo', () => {
+      let nowMs = 110_000;
+      const nowSpy = vi.spyOn(performance, 'now').mockImplementation(() => nowMs);
+      try {
+        const h = createControllerHarness();
+        h.sceneManager.isSoftwareProfileActive = vi.fn(() => true);
+        const debug = h.controller.getDebugApi();
+        debug.loadStage(0);
+
+        h.getInputCallbacks().onLaunch?.(makeAim({ power: 0.78 }));
+        h.setNextStepOutput({
+          poses: [],
+          projectilePoses: [],
+          activeBodiesCount: 15,
+          allSettled: false,
+          collapseRatio: 0.0,
+          impacts: [],
+          splashes: [],
+          fractures: [],
+          explosions: [],
+        });
+
+        // Pin 0.45x slow-mo at low FPS: 32 frames * 300ms = 9.6s wall, frameElapsed = 1.6s >= 1.5s,
+        // but scaled shotSimElapsedSec = 32 * 0.05 * 0.45 = 0.72s < 1.5s -> must stay 'simulating'
+        let simTime = 0;
+        for (let i = 0; i < 32; i++) {
+          h.gameLoop.setTimeScale(COLLAPSE_CAM_TIMESCALE);
+          h.getLoopCallbacks().onFixedStep(FIXED_DT, simTime);
+          nowMs += 300;
+          simTime += 0.05 * COLLAPSE_CAM_TIMESCALE;
+          h.getLoopCallbacks().onRender(0.5, 0.05, simTime);
+        }
+        expect(debug.getState().phase).toBe('simulating');
+      } finally {
+        nowSpy.mockRestore();
+      }
+    });
+
+    it('uses shorter Collapse Cam duration (0.25s) and faster ramp (3.6/s) on software profile while preserving 1.65s / 1.8/s hardware pacing', () => {
+      const burstOutput = {
+        collapseRatio: 0.25,
+        projectilePoses: [],
+        activeBodiesCount: 10,
+        allSettled: false,
+        impacts: [],
+        splashes: [],
+        fractures: [
+          { position: { x: 0, y: 4, z: 0 }, material: 'brass' as const, intensity: 1.0 },
+          { position: { x: -1, y: 4, z: 0 }, material: 'limestone' as const, intensity: 0.95 },
+          { position: { x: 1, y: 4, z: 0 }, material: 'limestone' as const, intensity: 0.95 },
+        ],
+        explosions: [],
+      };
+
+      // Software profile: triggers Collapse Cam, exits slow-mo hold after 0.25s realDt, ramps at 3.6/s
+      const sw = createControllerHarness();
+      sw.sceneManager.isSoftwareProfileActive = vi.fn(() => true);
+      sw.controller.getDebugApi().loadStage(0);
+      sw.getInputCallbacks().onLaunch?.(makeAim({ power: 0.78 }));
+      sw.setNextStepOutput(burstOutput);
+      sw.getLoopCallbacks().onFixedStep(FIXED_DT, 0.2);
+      expect(sw.gameLoop.getTimeScale()).toBe(COLLAPSE_CAM_TIMESCALE);
+      expect(sw.cameraRig.setCollapseCam).toHaveBeenCalledWith(true, expect.any(Object));
+      sw.clearHitstop();
+
+      // Advance 0.25s realDt (5 * 0.05s) -> Collapse Cam deactivates and starts ramping at 3.6/s
+      let swSim = 0.2;
+      for (let i = 0; i < 5; i++) {
+        swSim += 0.05 * sw.gameLoop.getTimeScale();
+        sw.getLoopCallbacks().onRender(0.5, 0.05, swSim);
+      }
+      expect(sw.cameraRig.setCollapseCam).toHaveBeenLastCalledWith(false);
+      // On the 5th frame (after deactivation), timeScale ramps by 0.05 * 3.6 = 0.18 -> 0.63
+      expect(sw.gameLoop.getTimeScale()).toBeCloseTo(COLLAPSE_CAM_TIMESCALE + 0.05 * 3.6, 5);
+      // 3 more frames (0.15s * 3.6 = 0.54) reaches full 1.0
+      for (let i = 0; i < 3; i++) {
+        swSim += 0.05 * sw.gameLoop.getTimeScale();
+        sw.getLoopCallbacks().onRender(0.5, 0.05, swSim);
+      }
+      expect(sw.gameLoop.getTimeScale()).toBe(1.0);
+
+      // Hardware profile: preserves full 1.65s slow-mo hold and 1.8/s ramp untouched
+      const hw = createControllerHarness();
+      hw.sceneManager.isSoftwareProfileActive = vi.fn(() => false);
+      hw.controller.getDebugApi().loadStage(0);
+      hw.getInputCallbacks().onLaunch?.(makeAim({ power: 0.78 }));
+      hw.setNextStepOutput(burstOutput);
+      hw.getLoopCallbacks().onFixedStep(FIXED_DT, 0.2);
+      expect(hw.gameLoop.getTimeScale()).toBe(COLLAPSE_CAM_TIMESCALE);
+      hw.clearHitstop();
+
+      // After 0.50s realDt (10 * 0.05s < 1.65s), hardware Collapse Cam is STILL active at 0.45x
+      let hwSim = 0.2;
+      for (let i = 0; i < 10; i++) {
+        hwSim += 0.05 * hw.gameLoop.getTimeScale();
+        hw.getLoopCallbacks().onRender(0.5, 0.05, hwSim);
+      }
+      expect(hw.gameLoop.getTimeScale()).toBe(COLLAPSE_CAM_TIMESCALE);
+
+      // Complete 1.65s total (23 more frames of 0.05s = 1.15s) -> deactivates and ramps by 0.05 * 1.8 = 0.09
+      for (let i = 0; i < 23; i++) {
+        hwSim += 0.05 * hw.gameLoop.getTimeScale();
+        hw.getLoopCallbacks().onRender(0.5, 0.05, hwSim);
+      }
+      expect(hw.cameraRig.setCollapseCam).toHaveBeenLastCalledWith(false);
+      expect(hw.gameLoop.getTimeScale()).toBeCloseTo(COLLAPSE_CAM_TIMESCALE + 0.05 * 1.8, 5);
+    });
+
+    it('finalizes victory promptly on software profile at 5 FPS (<= 4 frames / <= 0.8s wall) when collapseRatio is 0.82 and not yet settled', () => {
+      let nowMs = 120_000;
+      const nowSpy = vi.spyOn(performance, 'now').mockImplementation(() => nowMs);
+      try {
+        const h = createControllerHarness();
+        h.sceneManager.isSoftwareProfileActive = vi.fn(() => true);
+        const debug = h.controller.getDebugApi();
+        debug.loadStage(0);
+
+        h.getInputCallbacks().onLaunch?.(makeAim({ power: 0.78 }));
+        expect(debug.getState().phase).toBe('simulating');
+
+        h.setNextStepOutput({
+          collapseRatio: 0.82,
+          projectilePoses: [],
+          activeBodiesCount: 12,
+          allSettled: false,
+          impacts: [],
+          splashes: [],
+          fractures: [],
+          explosions: [],
+        });
+        h.getLoopCallbacks().onFixedStep(FIXED_DT, 0.5);
+
+        const startWallMs = nowMs;
+        let simTime = 0.5;
+        let framesToVictory = -1;
+        let wallMsToVictory = -1;
+
+        for (let f = 1; f <= 4; f++) {
+          nowMs += 200;
+          simTime += 0.05;
+          h.getLoopCallbacks().onRender(0.5, 0.05, simTime);
+          if (f === 1) {
+            expect(debug.getState().phase).toBe('simulating');
+          }
+          if (framesToVictory < 0 && debug.getState().phase === 'victory') {
+            framesToVictory = f;
+            wallMsToVictory = nowMs - startWallMs;
+          }
+        }
+
+        expect(debug.getState().phase).toBe('victory');
+        expect(framesToVictory).toBeGreaterThanOrEqual(2);
+        expect(framesToVictory).toBeLessThanOrEqual(4);
+        expect(wallMsToVictory).toBeLessThanOrEqual(800);
+        expect(h.audio.playVictory).toHaveBeenCalledTimes(1);
+        expect(h.progression.getStageRecord(0)?.stars).toBeGreaterThanOrEqual(1);
+      } finally {
+        nowSpy.mockRestore();
+      }
+    });
+
+    it('preserves full 1.0s cinematic victory grace on hardware profile at 60 FPS for collapseRatio 0.82', () => {
+      let nowMs = 130_000;
+      const nowSpy = vi.spyOn(performance, 'now').mockImplementation(() => nowMs);
+      try {
+        const h = createControllerHarness();
+        h.sceneManager.isSoftwareProfileActive = vi.fn(() => false);
+        const debug = h.controller.getDebugApi();
+        debug.loadStage(0);
+
+        h.getInputCallbacks().onLaunch?.(makeAim({ power: 0.78 }));
+        expect(debug.getState().phase).toBe('simulating');
+
+        h.setNextStepOutput({
+          collapseRatio: 0.82,
+          projectilePoses: [],
+          activeBodiesCount: 10,
+          allSettled: false,
+          impacts: [],
+          splashes: [],
+          fractures: [],
+          explosions: [],
+        });
+        h.getLoopCallbacks().onFixedStep(FIXED_DT, 0.5);
+
+        // Initial render on the same tick starts grace at nowMs = 130_000
+        let simTime = 0.5;
+        h.getLoopCallbacks().onRender(0.5, 1 / 60, simTime);
+        expect(debug.getState().phase).toBe('simulating');
+
+        const stepDt = 1 / 60;
+        const stepWallMs = 16.67;
+        for (let frame = 1; frame <= 61; frame++) {
+          nowMs += stepWallMs;
+          simTime += stepDt;
+          h.getLoopCallbacks().onRender(0.5, stepDt, simTime);
+          if (frame === 12 || frame === 30 || frame === 54) {
+            expect(debug.getState().phase).toBe('simulating');
+          }
+        }
+
+        expect(debug.getState().phase).toBe('victory');
+        expect(h.audio.playVictory).toHaveBeenCalledTimes(1);
+      } finally {
+        nowSpy.mockRestore();
+      }
+    });
+
+    it('completes hardware 1.0s victory grace in wall-clock time at 5 FPS while excluding document.hidden and webglcontextlost pauses and resetting on rebound', () => {
+      let nowMs = 140_000;
+      const nowSpy = vi.spyOn(performance, 'now').mockImplementation(() => nowMs);
+      try {
+        const h = createControllerHarness();
+        h.sceneManager.isSoftwareProfileActive = vi.fn(() => false);
+        const debug = h.controller.getDebugApi();
+        debug.loadStage(0);
+
+        // Part A: Simulating phase at 5 FPS with document.hidden + overlapping webglcontextlost pauses
+        h.getInputCallbacks().onLaunch?.(makeAim({ power: 0.78 }));
+        expect(debug.getState().phase).toBe('simulating');
+
+        h.setNextStepOutput({
+          collapseRatio: 0.82,
+          projectilePoses: [],
+          activeBodiesCount: 12,
+          allSettled: false,
+          impacts: [],
+          splashes: [],
+          fractures: [],
+          explosions: [],
+        });
+        let simTime = 0.5;
+        h.getLoopCallbacks().onFixedStep(FIXED_DT, simTime);
+        h.getLoopCallbacks().onRender(0.5, 0.05, simTime);
+        expect(debug.getState().phase).toBe('simulating');
+
+        // Advance 2 frames -> 400ms active wall, 0.10s realDt
+        for (let i = 0; i < 2; i++) {
+          nowMs += 200;
+          simTime += 0.05;
+          h.getLoopCallbacks().onRender(0.5, 0.05, simTime);
+          expect(debug.getState().phase).toBe('simulating');
+        }
+
+        // Pause 1 (document.hidden for +10s)
+        h.getLoopCallbacks().onVisibilityChange?.(true);
+        nowMs += 10_000;
+        h.getLoopCallbacks().onVisibilityChange?.(false);
+
+        // 1 frame -> 600ms active wall, 10.6s raw wall
+        nowMs += 200;
+        simTime += 0.05;
+        h.getLoopCallbacks().onRender(0.5, 0.05, simTime);
+        expect(debug.getState().phase).toBe('simulating');
+
+        // Pause 2 (overlapping document.hidden + webglcontextlost for +9s)
+        h.getLoopCallbacks().onVisibilityChange?.(true);
+        nowMs += 3_000;
+        h.controller.handleContextLost();
+        nowMs += 3_000;
+        h.getLoopCallbacks().onVisibilityChange?.(false);
+        nowMs += 3_000;
+        h.controller.handleContextRestored();
+
+        // 1 frame -> 800ms active wall, 19.8s raw wall
+        nowMs += 200;
+        simTime += 0.05;
+        h.getLoopCallbacks().onRender(0.5, 0.05, simTime);
+        expect(debug.getState().phase).toBe('simulating');
+
+        // 1 more frame -> 1000ms active wall (only 0.25s clamped realDt, NOT 4.0s / 20 frames!)
+        nowMs += 200;
+        simTime += 0.05;
+        h.getLoopCallbacks().onRender(0.5, 0.05, simTime);
+        expect(debug.getState().phase).toBe('victory');
+
+        // Part B: Late-cascading aiming phase (shotWallStartMs === null) pause exclusion & rebound reset
+        debug.loadStage(0);
+        expect(debug.getState().phase).toBe('aiming');
+
+        h.setNextStepOutput({
+          collapseRatio: 0.82,
+          projectilePoses: [],
+          activeBodiesCount: 12,
+          allSettled: false,
+          impacts: [],
+          splashes: [],
+          fractures: [],
+          explosions: [],
+        });
+        simTime = 1.0;
+        h.getLoopCallbacks().onFixedStep(FIXED_DT, simTime);
+        h.getLoopCallbacks().onRender(0.5, 0.05, simTime);
+        expect(debug.getState().phase).toBe('aiming');
+
+        // Advance 3 frames -> 600ms active wall
+        for (let i = 0; i < 3; i++) {
+          nowMs += 200;
+          simTime += 0.05;
+          h.getLoopCallbacks().onRender(0.5, 0.05, simTime);
+          expect(debug.getState().phase).toBe('aiming');
+        }
+
+        // Pause in aiming phase for +5s -> must NOT advance victory grace
+        h.getLoopCallbacks().onVisibilityChange?.(true);
+        nowMs += 5_000;
+        h.getLoopCallbacks().onVisibilityChange?.(false);
+
+        // 1 frame -> 800ms active wall
+        nowMs += 200;
+        simTime += 0.05;
+        h.getLoopCallbacks().onRender(0.5, 0.05, simTime);
+        expect(debug.getState().phase).toBe('aiming');
+
+        // Rebound below threshold (0.82 -> 0.72) resets both victoryGraceSec and victoryGraceStartWallMs
+        h.setNextStepOutput({
+          collapseRatio: 0.72,
+          projectilePoses: [],
+          activeBodiesCount: 12,
+          allSettled: false,
+          impacts: [],
+          splashes: [],
+          fractures: [],
+          explosions: [],
+        });
+        nowMs += 200;
+        simTime += 0.05;
+        h.getLoopCallbacks().onFixedStep(FIXED_DT, simTime);
+        h.getLoopCallbacks().onRender(0.5, 0.05, simTime);
+        expect(debug.getState().phase).toBe('aiming');
+
+        // Re-enter threshold (0.72 -> 0.82) after +2s -> must start a fresh 1.0s grace window
+        h.setNextStepOutput({
+          collapseRatio: 0.82,
+          projectilePoses: [],
+          activeBodiesCount: 12,
+          allSettled: false,
+          impacts: [],
+          splashes: [],
+          fractures: [],
+          explosions: [],
+        });
+        nowMs += 2_000;
+        simTime += 0.05;
+        h.getLoopCallbacks().onFixedStep(FIXED_DT, simTime);
+        h.getLoopCallbacks().onRender(0.5, 0.05, simTime);
+        expect(debug.getState().phase).toBe('aiming');
+
+        // Advance 4 frames (800ms) -> still aiming; 5th frame (1000ms) -> victory
+        for (let i = 0; i < 4; i++) {
+          nowMs += 200;
+          simTime += 0.05;
+          h.getLoopCallbacks().onRender(0.5, 0.05, simTime);
+          expect(debug.getState().phase).toBe('aiming');
+        }
+        nowMs += 200;
+        simTime += 0.05;
+        h.getLoopCallbacks().onRender(0.5, 0.05, simTime);
+        expect(debug.getState().phase).toBe('victory');
+      } finally {
+        nowSpy.mockRestore();
+      }
+    });
+
+    it('T5-C2A-02: blocks aiming and Shot 2 launch during late-cascade victoryGrace in aiming phase (preserving 3 stars & 4600 pts), and cleanly re-enables aiming on rebound', () => {
+      let nowMs = 200_000;
+      const nowSpy = vi.spyOn(performance, 'now').mockImplementation(() => nowMs);
+      try {
+        const h = createControllerHarness();
+        h.sceneManager.isSoftwareProfileActive = vi.fn(() => false);
+        const debug = h.controller.getDebugApi();
+        debug.loadStage(0); // Stage 1 Watchtower: parShots=1, shotBudget=4, collapseThreshold=0.80
+
+        // Shot 1 settles into 'aiming' at collapseRatio = 0.78 (shotsUsed = 1)
+        h.getInputCallbacks().onLaunch?.(makeAim({ power: 0.78 }));
+        expect(debug.getState().shotsUsed).toBe(1);
+        h.setNextStepOutput({
+          collapseRatio: 0.78,
+          projectilePoses: [],
+          activeBodiesCount: 0,
+          allSettled: true,
+          impacts: [],
+          splashes: [],
+          fractures: [],
+          explosions: [],
+        });
+        h.getLoopCallbacks().onFixedStep(FIXED_DT, 0.5);
+        h.getLoopCallbacks().onRender(0.5, 0.05, 0.5);
+        expect(debug.getState().phase).toBe('aiming');
+        expect(h.input.setAimingEnabled).toHaveBeenLastCalledWith(true);
+
+        // Late cascade pushes collapseRatio = 0.85 while still in 'aiming' (allSettled = false)
+        h.setNextStepOutput({
+          collapseRatio: 0.85,
+          projectilePoses: [],
+          activeBodiesCount: 6,
+          allSettled: false,
+          impacts: [],
+          splashes: [],
+          fractures: [],
+          explosions: [],
+        });
+        h.getLoopCallbacks().onFixedStep(FIXED_DT, 0.6);
+        expect(h.input.setAimingEnabled).toHaveBeenLastCalledWith(false);
+        h.getLoopCallbacks().onRender(0.5, 0.05, 0.6);
+        expect(debug.getState().phase).toBe('aiming');
+
+        // Player releasing Shot 2 during victoryGrace must be blocked
+        h.getInputCallbacks().onLaunch?.(makeAim({ power: 0.82 }));
+        expect(debug.getState().shotsUsed).toBe(1);
+        expect(debug.getState().phase).toBe('aiming');
+
+        // Complete 1.0s victoryGrace -> victory preserves 3 stars, score 4600, shotsUsed 1
+        nowMs += 1_100;
+        h.getLoopCallbacks().onRender(0.5, 0.05, 1.7);
+        const finalState = debug.getState();
+        expect(finalState.phase).toBe('victory');
+        expect(finalState.shotsUsed).toBe(1);
+        expect(finalState.stars).toBe(3);
+        expect(finalState.score).toBe(4600);
+
+        // Part B: Rebound 0.85 -> 0.72 during 'aiming' resets victoryGrace and re-enables aiming
+        debug.loadStage(0);
+        h.getInputCallbacks().onLaunch?.(makeAim({ power: 0.78 }));
+        h.setNextStepOutput({
+          collapseRatio: 0.78,
+          projectilePoses: [],
+          activeBodiesCount: 0,
+          allSettled: true,
+          impacts: [],
+          splashes: [],
+          fractures: [],
+          explosions: [],
+        });
+        h.getLoopCallbacks().onFixedStep(FIXED_DT, 2.0);
+        h.getLoopCallbacks().onRender(0.5, 0.05, 2.0);
+        expect(debug.getState().phase).toBe('aiming');
+
+        // Cross threshold -> disables aiming
+        h.setNextStepOutput({
+          collapseRatio: 0.85,
+          projectilePoses: [],
+          activeBodiesCount: 4,
+          allSettled: false,
+          impacts: [],
+          splashes: [],
+          fractures: [],
+          explosions: [],
+        });
+        h.getLoopCallbacks().onFixedStep(FIXED_DT, 2.1);
+        h.getLoopCallbacks().onRender(0.5, 0.05, 2.1);
+        expect(h.input.setAimingEnabled).toHaveBeenLastCalledWith(false);
+
+        // Rebound below threshold (0.85 -> 0.72) -> resets grace and re-enables aiming
+        h.setNextStepOutput({
+          collapseRatio: 0.72,
+          projectilePoses: [],
+          activeBodiesCount: 4,
+          allSettled: false,
+          impacts: [],
+          splashes: [],
+          fractures: [],
+          explosions: [],
+        });
+        nowMs += 200;
+        h.getLoopCallbacks().onFixedStep(FIXED_DT, 2.2);
+        expect(h.input.setAimingEnabled).toHaveBeenLastCalledWith(true);
+        h.getLoopCallbacks().onRender(0.5, 0.05, 2.2);
+
+        // Follow-up shot now succeeds cleanly
+        h.getInputCallbacks().onLaunch?.(makeAim({ power: 0.82 }));
+        expect(debug.getState().shotsUsed).toBe(2);
+        expect(debug.getState().phase).toBe('simulating');
+      } finally {
+        nowSpy.mockRestore();
+      }
+    });
+
+    it('T5-C2B-01: subsequent canvas pointerdown after iOS Safari audio interruption invokes audio.unlock() and resumes AudioContext to running', () => {
+      const listeners = new Map<string, Set<EventListener>>();
+      const winListeners = new Map<string, Set<EventListener>>();
+      const mockCanvas = {
+        addEventListener: (type: string, fn: EventListener) => {
+          let s = listeners.get(type);
+          if (!s) {
+            s = new Set();
+            listeners.set(type, s);
+          }
+          s.add(fn);
+        },
+        removeEventListener: (type: string, fn: EventListener) => listeners.get(type)?.delete(fn),
+        getBoundingClientRect: () => ({ left: 0, top: 0, right: 402, bottom: 874, width: 402, height: 874 }),
+        setPointerCapture: vi.fn(),
+        hasPointerCapture: vi.fn(() => false),
+        releasePointerCapture: vi.fn(),
+      };
+
+      const origWin = globalThis.window;
+      Object.defineProperty(globalThis, 'window', {
+        configurable: true,
+        value: {
+          innerWidth: 402,
+          innerHeight: 874,
+          addEventListener: (type: string, fn: EventListener) => {
+            let s = winListeners.get(type);
+            if (!s) {
+              s = new Set();
+              winListeners.set(type, s);
+            }
+            s.add(fn);
+          },
+          removeEventListener: (type: string, fn: EventListener) => winListeners.get(type)?.delete(fn),
+        },
+      });
+
+      const makeParam = () => ({
+        value: 1,
+        setValueAtTime: vi.fn(),
+        linearRampToValueAtTime: vi.fn(),
+        exponentialRampToValueAtTime: vi.fn(),
+        setTargetAtTime: vi.fn(),
+        cancelScheduledValues: vi.fn(),
+      });
+      const mockAudioCtx = {
+        state: 'suspended' as AudioContextState,
+        currentTime: 0,
+        sampleRate: 44100,
+        destination: {},
+        resume: vi.fn(async () => {
+          mockAudioCtx.state = 'running';
+        }),
+        suspend: vi.fn(async () => {
+          mockAudioCtx.state = 'suspended';
+        }),
+        close: vi.fn(async () => {
+          mockAudioCtx.state = 'closed';
+        }),
+        createGain: vi.fn(() => ({ gain: makeParam(), connect: vi.fn(), disconnect: vi.fn() })),
+        createDynamicsCompressor: vi.fn(() => ({
+          threshold: makeParam(),
+          knee: makeParam(),
+          ratio: makeParam(),
+          attack: makeParam(),
+          release: makeParam(),
+          connect: vi.fn(),
+          disconnect: vi.fn(),
+        })),
+        createBiquadFilter: vi.fn(() => ({
+          type: 'lowpass',
+          frequency: makeParam(),
+          Q: makeParam(),
+          connect: vi.fn(),
+          disconnect: vi.fn(),
+        })),
+        createBuffer: vi.fn((_c: number, len: number, sr: number) => ({
+          length: len,
+          sampleRate: sr,
+          numberOfChannels: 1,
+          duration: len / sr,
+          getChannelData: () => new Float32Array(len),
+        })),
+        createBufferSource: vi.fn(() => ({
+          buffer: null,
+          loop: false,
+          onended: null,
+          connect: vi.fn(),
+          disconnect: vi.fn(),
+          start: vi.fn(),
+          stop: vi.fn(),
+        })),
+        createOscillator: vi.fn(() => ({
+          type: 'sine',
+          frequency: makeParam(),
+          onended: null,
+          connect: vi.fn(),
+          disconnect: vi.fn(),
+          start: vi.fn(),
+          stop: vi.fn(),
+        })),
+      };
+
+      const realAudio = new AudioEngine({
+        createContext: () => mockAudioCtx as unknown as AudioContext,
+      });
+      const unlockSpy = vi.spyOn(realAudio, 'unlock');
+
+      const base = createControllerHarness();
+      const ctrl = new GameController({
+        canvas: mockCanvas,
+        sceneManager: base.sceneManager,
+        cameraRig: base.cameraRig,
+        ocean: base.ocean,
+        vfx: base.vfx,
+        materials: base.materials,
+        physics: base.physics,
+        audio: realAudio,
+        progression: base.progression,
+        initialViewport: { width: 402, height: 874, dpr: 2 },
+        createHud: () => base.hud,
+        createInput: (cbs: InputCallbacks) => {
+          return new InputManager(mockCanvas as unknown as HTMLCanvasElement, cbs);
+        },
+        createGameLoop: () => base.gameLoop,
+        createBlockBatch: () => ({
+          root: new THREE.Group(),
+          updateBlockTransform: vi.fn(),
+          commitUpdates: vi.fn(),
+          onContextLost: vi.fn(),
+          onContextRestored: vi.fn(),
+          dispose: vi.fn(),
+        }),
+      });
+
+      try {
+        const dispatchCanvas = (type: string, ev: Record<string, unknown>) => {
+          for (const fn of Array.from(listeners.get(type) ?? [])) {
+            fn(ev as unknown as Event);
+          }
+        };
+
+        // 1st canvas touch unlocks audio to running
+        dispatchCanvas('pointerdown', {
+          pointerId: 1,
+          pointerType: 'touch',
+          button: 0,
+          clientX: 200,
+          clientY: 700,
+        });
+        dispatchCanvas('pointerup', {
+          pointerId: 1,
+          pointerType: 'touch',
+          button: 0,
+          clientX: 200,
+          clientY: 700,
+        });
+        expect(mockAudioCtx.state).toBe('running');
+        expect(unlockSpy).toHaveBeenCalledTimes(1);
+
+        // Simulate iOS Safari audio interruption (call/Siri/route change)
+        mockAudioCtx.state = 'interrupted' as AudioContextState;
+        mockAudioCtx.resume.mockClear();
+        unlockSpy.mockClear();
+
+        // Subsequent canvas touch must re-invoke audio.unlock() and resume to running
+        dispatchCanvas('pointerdown', {
+          pointerId: 2,
+          pointerType: 'touch',
+          button: 0,
+          clientX: 200,
+          clientY: 700,
+        });
+        expect(unlockSpy).toHaveBeenCalledTimes(1);
+        expect(mockAudioCtx.resume).toHaveBeenCalledTimes(1);
+        expect(mockAudioCtx.state).toBe('running');
+      } finally {
+        ctrl.dispose();
+        realAudio.dispose();
+        Object.defineProperty(globalThis, 'window', { configurable: true, value: origWin });
+      }
+    });
+
+    it('T5-C3B-03: loadEndlessStage invokes pruneGeometryCache(200) at the safe zero-live-mesh boundary and bounds real geometryCache across 65 Endless Spire waves', () => {
+      disposeGeometryCache();
+      const mats = createMaterialSet();
+      const callOrder: string[] = [];
+      let liveBatches = 0;
+      const base = createControllerHarness();
+      const pruneSpy = vi.fn((maxEntries?: number) => {
+        // Must strictly execute at zero-live-mesh boundary (after activeBlockBatch.dispose() and before createBlockBatch)
+        expect(liveBatches).toBe(0);
+        callOrder.push(`prune:${maxEntries}`);
+        return pruneGeometryCache(maxEntries);
+      });
+
+      const ctrl = new GameController({
+        canvas: {
+          getBoundingClientRect: () => ({
+            left: 0,
+            top: 0,
+            right: 402,
+            bottom: 874,
+            width: 402,
+            height: 874,
+          }),
+        },
+        sceneManager: base.sceneManager,
+        cameraRig: base.cameraRig,
+        ocean: base.ocean,
+        vfx: base.vfx,
+        materials: mats,
+        physics: base.physics,
+        audio: base.audio,
+        progression: base.progression,
+        initialViewport: { width: 402, height: 874, dpr: 2 },
+        createHud: () => base.hud,
+        createInput: () => base.input,
+        createGameLoop: () => base.gameLoop,
+        pruneGeometryCache: pruneSpy,
+        createBlockBatch: (blocks, materialSet) => {
+          callOrder.push('create');
+          const batch = new BlockBatchRenderer(blocks, materialSet as MaterialSet);
+          liveBatches++;
+          const origDispose = batch.dispose.bind(batch);
+          let batchDisposed = false;
+          batch.dispose = () => {
+            if (!batchDisposed) {
+              batchDisposed = true;
+              liveBatches--;
+              callOrder.push('dispose');
+            }
+            origDispose();
+          };
+          return batch;
+        },
+      });
+
+      try {
+        for (let i = 0; i < 65; i++) {
+          ctrl.loadEndlessStage(1337 + i, i + 1, 'aiming');
+          expect(getGeometryCacheSize()).toBeLessThanOrEqual(230);
+        }
+
+        // Initial boot + 65 Endless loads = 66 stage switches, each invoking pruneGeometryCache(200)
+        expect(pruneSpy).toHaveBeenCalledTimes(66);
+        expect(pruneSpy).toHaveBeenLastCalledWith(200);
+        // After the initial boot (prune -> create), every subsequent switch follows dispose -> prune:200 -> create
+        expect(callOrder.slice(0, 5)).toEqual([
+          'prune:200',
+          'create',
+          'dispose',
+          'prune:200',
+          'create',
+        ]);
+
+        // Active scene still has live InstancedMeshes for wave 65 with intact BufferAttributes
+        let activeInstancedCount = 0;
+        base.sceneManager.scene.traverse((obj) => {
+          if (obj instanceof THREE.InstancedMesh) {
+            activeInstancedCount++;
+            expect(obj.geometry.getAttribute('position')?.count ?? 0).toBeGreaterThan(0);
+          }
+        });
+        expect(activeInstancedCount).toBeGreaterThan(0);
+      } finally {
+        ctrl.dispose();
+        base.controller.dispose();
+        disposeGeometryCache();
+      }
     });
   });
 });

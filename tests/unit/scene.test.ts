@@ -279,6 +279,28 @@ describe('render/SceneManager adaptive software profile & CSS breachPulse stabil
     nowMs = 20_455;
     expect(sm.isGpuBusy()).toBe(false);
 
+    // Urgent mode still respects UNSIGNALED fences, then unblocks immediately upon SIGNALED
+    // while idle mode (urgent=false) still observes the full 250ms breathing gap
+    nowMs = 21_000;
+    mockEnv.syncStatus = gl.UNSIGNALED;
+    sm.render(1 / 60);
+    nowMs = 21_100;
+    expect(sm.isGpuBusy(true)).toBe(true);
+
+    mockEnv.syncStatus = gl.SIGNALED;
+    nowMs = 21_200;
+    expect(sm.isGpuBusy(true)).toBe(false);
+    expect(gl.deleteSync).toHaveBeenCalledTimes(3);
+    expect(sm.isGpuBusy(false)).toBe(true);
+
+    // No pending fence: urgent=true still unblocks immediately while urgent=false waits 250ms
+    nowMs = 21_245;
+    expect(sm.isGpuBusy(true)).toBe(false);
+    expect(sm.isGpuBusy(false)).toBe(true);
+
+    nowMs = 21_455;
+    expect(sm.isGpuBusy(false)).toBe(false);
+
     sm.dispose();
   });
 

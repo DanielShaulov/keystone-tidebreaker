@@ -919,6 +919,66 @@ describe('F14 — 12 Campaign Stages, EndlessGenerator & ProgressionStore', () =
       }
     });
 
+    it('strikes s1_ks_base and collapses Stage 1 Watchtower (>= 0.8) on desktop_hd 1280x720 pulls [95, 110, 112, 120, 135], while extreme side drag misses cleanly', () => {
+      const stage = CAMPAIGN_STAGES[0]!;
+      const rig = new CameraRig(1280, 720);
+      rig.setFraming(stage.cameraTargetY, stage.cameraDistance, true);
+      rig.resetOrbit(0.42, 0.28, true);
+      const originVec = rig.getLaunchOrigin();
+      const origin: Vec3 = { x: originVec.x, y: originVec.y, z: originVec.z };
+
+      const results: Array<{
+        dy: number;
+        hitBlockId: string | null;
+        maxCollapse: number;
+      }> = [];
+      for (const dy of [95, 110, 112, 120, 135]) {
+        const world = new PhysicsWorld();
+        world.loadStage(stage);
+        try {
+          for (let i = 1; i <= 10; i++) {
+            world.step(FIXED_DT, i * FIXED_DT);
+          }
+          const aim = buildPortraitAim(0, dy);
+          const vel = computeLaunchVelocity('slug', origin, stage.cameraTargetY, aim);
+          const pred = world.predictTrajectory('slug', origin, vel, 100);
+          world.fireOrdnance('slug', origin, vel);
+          let maxCollapse = 0;
+          for (let t = 1; t <= 420; t++) {
+            const out = world.step(FIXED_DT, (10 + t) * FIXED_DT);
+            if (out.collapseRatio > maxCollapse) maxCollapse = out.collapseRatio;
+          }
+          results.push({
+            dy,
+            hitBlockId: pred.hitBlockId,
+            maxCollapse,
+          });
+        } finally {
+          world.dispose();
+        }
+      }
+
+      const diag = results
+        .map((r) => `dy=${r.dy}:hit=${r.hitBlockId},col=${r.maxCollapse.toFixed(3)}`)
+        .join(' | ');
+      for (const r of results) {
+        expect(r.hitBlockId, `Desktop Stage 1 dy=${r.dy}px (${diag})`).toBe('s1_ks_base');
+        expect(r.maxCollapse, `Desktop Stage 1 dy=${r.dy}px (${diag})`).toBeGreaterThanOrEqual(0.8);
+      }
+
+      // Extreme side drag (-140, 40) misses cleanly into the ocean
+      const worldMiss = new PhysicsWorld();
+      worldMiss.loadStage(stage);
+      try {
+        const missAim = buildPortraitAim(-140, 40);
+        const missVel = computeLaunchVelocity('slug', origin, stage.cameraTargetY, missAim);
+        const predMiss = worldMiss.predictTrajectory('slug', origin, missVel, 100);
+        expect(predMiss.hitBlockId).toBeNull();
+      } finally {
+        worldMiss.dispose();
+      }
+    });
+
     it('reaches every Story-0 base keystone across ALL 12 campaign stages and representative Endless seeds (waves 1 & 5) via real 402x874 portrait slingshot drags', () => {
       const rig = new CameraRig(IPHONE_18_PRO_WIDTH, IPHONE_18_PRO_HEIGHT);
       const yaws = [0, 0.42, -0.42, 0.9, -0.9, Math.PI];
@@ -984,5 +1044,514 @@ describe('F14 — 12 Campaign Stages, EndlessGenerator & ProgressionStore', () =
         verifyStory0KeystonesReachable(`Endless(${seed}, w5)`, generateEndlessStage(seed, 5));
       }
     });
+
+    it('strikes s12_ks_gate and triggers genuine central-keep collapse & ocean splashes on Stage 12 Grand Sea Citadel straight-down portrait pulls', () => {
+      const stage = CAMPAIGN_STAGES[11]!;
+      const rig = new CameraRig(IPHONE_18_PRO_WIDTH, IPHONE_18_PRO_HEIGHT);
+      rig.setFraming(stage.cameraTargetY, stage.cameraDistance, true);
+      rig.resetOrbit(0.42, 0.28, true);
+      const originVec = rig.getLaunchOrigin();
+      const origin: Vec3 = { x: originVec.x, y: originVec.y, z: originVec.z };
+
+      for (const dy of [95, 110, 115, 116, 125, 135]) {
+        const world = new PhysicsWorld();
+        world.loadStage(stage);
+        try {
+          for (let i = 1; i <= 15; i++) {
+            world.step(FIXED_DT, i * FIXED_DT);
+          }
+          const aim = buildPortraitAim(0, dy);
+          const vel = computeLaunchVelocity('slug', origin, stage.cameraTargetY, aim);
+          const pred = world.predictTrajectory('slug', origin, vel, 120);
+          expect(pred.hitBlockId, `Stage 12 dy=${dy}px hit block`).toBe('s12_ks_gate');
+          world.fireOrdnance('slug', origin, vel);
+
+          let maxCollapse = 0;
+          let splashes = 0;
+          let fractures = 0;
+          for (let t = 1; t <= 240; t++) {
+            const out = world.step(FIXED_DT, (15 + t) * FIXED_DT);
+            expect(allPosesFinite(out)).toBe(true);
+            if (out.collapseRatio > maxCollapse) maxCollapse = out.collapseRatio;
+            splashes += out.splashes.length;
+            fractures += out.fractures.length;
+          }
+          expect(fractures, `Stage 12 dy=${dy}px fractures`).toBeGreaterThan(10);
+          expect(maxCollapse, `Stage 12 dy=${dy}px collapseRatio`).toBeGreaterThan(0.15);
+          expect(splashes, `Stage 12 dy=${dy}px ocean splashes`).toBeGreaterThanOrEqual(2);
+        } finally {
+          world.dispose();
+        }
+      }
+    });
+
+    it('collapses load-bearing gatehouse & flanking bastions on Stage 12 offset portrait pulls across dx in [-25..+25] and dy in [105, 115, 125]', () => {
+      const stage = CAMPAIGN_STAGES[11]!;
+      const rig = new CameraRig(IPHONE_18_PRO_WIDTH, IPHONE_18_PRO_HEIGHT);
+      rig.setFraming(stage.cameraTargetY, stage.cameraDistance, true);
+      rig.resetOrbit(0.42, 0.28, true);
+      const originVec = rig.getLaunchOrigin();
+      const origin: Vec3 = { x: originVec.x, y: originVec.y, z: originVec.z };
+
+      for (const dy of [105, 115, 125]) {
+        for (const dx of [-25, -18, -12, -8, 0, 8, 12, 18, 25]) {
+          const world = new PhysicsWorld();
+          world.loadStage(stage);
+          try {
+            for (let i = 1; i <= 15; i++) {
+              world.step(FIXED_DT, i * FIXED_DT);
+            }
+            const aim = buildPortraitAim(dx, dy);
+            const vel = computeLaunchVelocity('slug', origin, stage.cameraTargetY, aim);
+            const pred = world.predictTrajectory('slug', origin, vel, 120);
+            expect(pred.hitBlockId, `Stage 12 (dx=${dx}, dy=${dy}) hit block`).not.toBeNull();
+            world.fireOrdnance('slug', origin, vel);
+
+            let maxCollapse = 0;
+            let splashes = 0;
+            for (let t = 1; t <= 240; t++) {
+              const out = world.step(FIXED_DT, (15 + t) * FIXED_DT);
+              expect(allPosesFinite(out), `Stage 12 (dx=${dx}, dy=${dy}) finite poses`).toBe(true);
+              if (out.collapseRatio > maxCollapse) maxCollapse = out.collapseRatio;
+              splashes += out.splashes.length;
+            }
+            expect(
+              maxCollapse,
+              `Stage 12 (dx=${dx}, dy=${dy}) collapseRatio >= 0.10`,
+            ).toBeGreaterThanOrEqual(0.1);
+            expect(
+              maxCollapse,
+              `Stage 12 (dx=${dx}, dy=${dy}) collapseRatio < 0.80 (not trivially 1-shot)`,
+            ).toBeLessThan(0.8);
+            expect(
+              splashes,
+              `Stage 12 (dx=${dx}, dy=${dy}) ocean splashes >= 2`,
+            ).toBeGreaterThanOrEqual(2);
+          } finally {
+            world.dispose();
+          }
+        }
+      }
+    }, 30_000);
+
+    const BREACH_FUSE_DELAYS: readonly (number | null)[] = [
+      0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70, null,
+    ];
+
+    function getDefaultPortraitOrigin(stage: StageDefinition): Vec3 {
+      const rig = new CameraRig(IPHONE_18_PRO_WIDTH, IPHONE_18_PRO_HEIGHT);
+      rig.setFraming(stage.cameraTargetY, stage.cameraDistance, true);
+      rig.resetOrbit(0.42, 0.28, true);
+      const v = rig.getLaunchOrigin();
+      return { x: v.x, y: v.y, z: v.z };
+    }
+
+    interface PortraitShotOpts {
+      simTicks?: number;
+      manualDelayTicks?: number | null;
+      warmupTicks?: number;
+    }
+
+    interface PortraitShotResult {
+      hitBlockId: string | null;
+      hitY: number | null;
+      armedTick: number | null;
+      detonatedManually: boolean;
+      maxCollapse: number;
+      finalCollapse: number;
+      fractures: number;
+      splashes: number;
+      allSettled: boolean;
+    }
+
+    function runPortraitSingleShot(
+      stage: StageDefinition,
+      kind: OrdnanceKind,
+      dx: number,
+      dy: number,
+      opts: PortraitShotOpts = {},
+    ): PortraitShotResult {
+      const simTicks = opts.simTicks ?? 600;
+      const warmupTicks = opts.warmupTicks ?? 15;
+      const manualDelayTicks = opts.manualDelayTicks ?? null;
+      const origin = getDefaultPortraitOrigin(stage);
+
+      const world = new PhysicsWorld();
+      world.loadStage(stage);
+      try {
+        let simTick = 0;
+        for (let i = 1; i <= warmupTicks; i++) {
+          simTick += 1;
+          world.step(FIXED_DT, simTick * FIXED_DT);
+        }
+
+        const aim = buildPortraitAim(dx, dy);
+        const vel = computeLaunchVelocity(kind, origin, stage.cameraTargetY, aim);
+        const pred = world.predictTrajectory(kind, origin, vel, 120);
+        world.fireOrdnance(kind, origin, vel);
+
+        let armedTick: number | null = null;
+        let detonatedManually = false;
+        let maxCollapse = 0;
+        let finalCollapse = 0;
+        let fractures = 0;
+        let splashes = 0;
+        let allSettled = false;
+
+        for (let t = 1; t <= simTicks; t++) {
+          simTick += 1;
+          const out = world.step(FIXED_DT, simTick * FIXED_DT);
+          expect(
+            allPosesFinite(out),
+            `Stage ${stage.id} ${kind} (${dx}, ${dy}) delay=${manualDelayTicks ?? 'auto'} finite poses at t=${t}`,
+          ).toBe(true);
+
+          if (kind === 'breach') {
+            if (armedTick === null && world.hasArmedBreach()) {
+              armedTick = t;
+            }
+            if (
+              manualDelayTicks !== null &&
+              armedTick !== null &&
+              !detonatedManually &&
+              t - armedTick >= manualDelayTicks
+            ) {
+              expect(
+                world.detonateActiveBreach(),
+                `Stage ${stage.id} breach (${dx}, ${dy}) +${manualDelayTicks}t manual detonate`,
+              ).toBe(true);
+              detonatedManually = true;
+            }
+          }
+
+          if (out.collapseRatio > maxCollapse) maxCollapse = out.collapseRatio;
+          finalCollapse = out.collapseRatio;
+          fractures += out.fractures.length;
+          splashes += out.splashes.length;
+          allSettled = out.allSettled;
+        }
+
+        return {
+          hitBlockId: pred.hitBlockId,
+          hitY: pred.hitPoint ? pred.hitPoint.y : null,
+          armedTick,
+          detonatedManually,
+          maxCollapse,
+          finalCollapse,
+          fractures,
+          splashes,
+          allSettled,
+        };
+      } finally {
+        world.dispose();
+      }
+    }
+
+    interface SequenceShotSpec {
+      kind: OrdnanceKind;
+      dx: number;
+      dy: number;
+      simTicks?: number;
+      manualDelayTicks?: number | null;
+    }
+
+    interface SequenceResult {
+      perShot: Array<{
+        maxCollapse: number;
+        endCollapse: number;
+        armedTick: number | null;
+        detonatedManually: boolean;
+      }>;
+      finalCollapse: number;
+      totalFractures: number;
+      totalSplashes: number;
+    }
+
+    function runPortraitSequence(
+      stage: StageDefinition,
+      shots: readonly SequenceShotSpec[],
+      warmupTicks = 15,
+    ): SequenceResult {
+      const origin = getDefaultPortraitOrigin(stage);
+      const world = new PhysicsWorld();
+      world.loadStage(stage);
+      try {
+        let simTick = 0;
+        for (let i = 1; i <= warmupTicks; i++) {
+          simTick += 1;
+          world.step(FIXED_DT, simTick * FIXED_DT);
+        }
+
+        const perShot: SequenceResult['perShot'] = [];
+        let finalCollapse = 0;
+        let totalFractures = 0;
+        let totalSplashes = 0;
+
+        for (let shotIdx = 0; shotIdx < shots.length; shotIdx++) {
+          const shot = shots[shotIdx]!;
+          const simTicks = shot.simTicks ?? 360;
+          const manualDelayTicks = shot.manualDelayTicks ?? null;
+          const aim = buildPortraitAim(shot.dx, shot.dy);
+          const vel = computeLaunchVelocity(shot.kind, origin, stage.cameraTargetY, aim);
+          world.fireOrdnance(shot.kind, origin, vel);
+
+          let armedTick: number | null = null;
+          let detonatedManually = false;
+          let shotMaxCollapse = 0;
+          let shotEndCollapse = 0;
+
+          for (let t = 1; t <= simTicks; t++) {
+            simTick += 1;
+            const out = world.step(FIXED_DT, simTick * FIXED_DT);
+            expect(
+              allPosesFinite(out),
+              `Stage ${stage.id} shot ${shotIdx + 1} (${shot.kind} ${shot.dx},${shot.dy}) finite poses`,
+            ).toBe(true);
+
+            if (shot.kind === 'breach') {
+              if (armedTick === null && world.hasArmedBreach()) {
+                armedTick = t;
+              }
+              if (
+                manualDelayTicks !== null &&
+                armedTick !== null &&
+                !detonatedManually &&
+                t - armedTick >= manualDelayTicks
+              ) {
+                expect(
+                  world.detonateActiveBreach(),
+                  `Stage ${stage.id} breach shot ${shotIdx + 1} manual detonate`,
+                ).toBe(true);
+                detonatedManually = true;
+              }
+            }
+
+            if (out.collapseRatio > shotMaxCollapse) shotMaxCollapse = out.collapseRatio;
+            shotEndCollapse = out.collapseRatio;
+            finalCollapse = out.collapseRatio;
+            totalFractures += out.fractures.length;
+            totalSplashes += out.splashes.length;
+          }
+
+          perShot.push({
+            maxCollapse: shotMaxCollapse,
+            endCollapse: shotEndCollapse,
+            armedTick,
+            detonatedManually,
+          });
+        }
+
+        return {
+          perShot,
+          finalCollapse,
+          totalFractures,
+          totalSplashes,
+        };
+      } finally {
+        world.dispose();
+      }
+    }
+
+    it('strikes s9_ks_base and triggers genuine steel derrick collapse & ocean splashes on Stage 9 straight-down portrait Resonance pulls (600 ticks, no 1-shot cheese)', () => {
+      const stage = CAMPAIGN_STAGES[8]!;
+      for (const dy of [95, 110, 112, 125, 130, 138]) {
+        const res = runPortraitSingleShot(stage, 'resonance', 0, dy, { simTicks: 600 });
+        const diag = `S9 resonance (0,${dy}) hit=${res.hitBlockId} max=${res.maxCollapse.toFixed(4)} end=${res.finalCollapse.toFixed(4)} frac=${res.fractures} spl=${res.splashes}`;
+        expect(res.hitBlockId, diag).toBe('s9_ks_base');
+        expect(res.fractures, diag).toBeGreaterThan(10);
+        expect(res.maxCollapse, diag).toBeGreaterThanOrEqual(0.15);
+        expect(res.maxCollapse, diag).toBeLessThanOrEqual(0.75);
+        expect(res.splashes, diag).toBeGreaterThanOrEqual(4);
+      }
+    }, 30_000);
+
+    it('collapses flanking offshore steel truss wings on Stage 9 offset portrait Resonance pulls (dx in {-15, +15}, dy = 112, 600 ticks)', () => {
+      const stage = CAMPAIGN_STAGES[8]!;
+      for (const dx of [-15, 15]) {
+        const res = runPortraitSingleShot(stage, 'resonance', dx, 112, { simTicks: 600 });
+        const diag = `S9 resonance (${dx},112) hit=${res.hitBlockId} max=${res.maxCollapse.toFixed(4)} end=${res.finalCollapse.toFixed(4)} frac=${res.fractures}`;
+        expect(res.hitBlockId, diag).not.toBeNull();
+        expect(res.fractures, diag).toBeGreaterThan(0);
+        expect(res.maxCollapse, diag).toBeGreaterThanOrEqual(0.15);
+        expect(res.maxCollapse, diag).toBeLessThanOrEqual(0.75);
+      }
+    }, 30_000);
+
+    it('reaches >= 0.80 Victory on Stage 9 within 3 portrait Resonance-only shots [(0, 112), (-15, 112), (+15, 112)]', () => {
+      const stage = CAMPAIGN_STAGES[8]!;
+      const seq = runPortraitSequence(stage, [
+        { kind: 'resonance', dx: 0, dy: 112, simTicks: 360 },
+        { kind: 'resonance', dx: -15, dy: 112, simTicks: 360 },
+        { kind: 'resonance', dx: 15, dy: 112, simTicks: 360 },
+      ]);
+      expect(seq.perShot[0]!.endCollapse).toBeLessThanOrEqual(0.75);
+      expect(seq.totalFractures).toBeGreaterThan(20);
+      expect(seq.finalCollapse).toBeGreaterThanOrEqual(stage.collapseThreshold);
+    }, 30_000);
+
+    it('prevents 1-shot cheese on Stage 9 portrait Slug (0, 112) and Vortex (0, 112) / (0, 100) over 600 ticks while delivering genuine central collapse', () => {
+      const stage = CAMPAIGN_STAGES[8]!;
+      const cases: Array<{ kind: OrdnanceKind; dx: number; dy: number }> = [
+        { kind: 'slug', dx: 0, dy: 112 },
+        { kind: 'vortex', dx: 0, dy: 112 },
+        { kind: 'vortex', dx: 0, dy: 100 },
+      ];
+      for (const c of cases) {
+        const res = runPortraitSingleShot(stage, c.kind, c.dx, c.dy, { simTicks: 600 });
+        const diag = `S9 ${c.kind} (${c.dx},${c.dy}) hit=${res.hitBlockId} max=${res.maxCollapse.toFixed(4)} end=${res.finalCollapse.toFixed(4)} frac=${res.fractures}`;
+        expect(res.hitBlockId, diag).not.toBeNull();
+        expect(res.maxCollapse, diag).toBeGreaterThanOrEqual(0.15);
+        expect(res.maxCollapse, diag).toBeLessThanOrEqual(0.75);
+      }
+    }, 30_000);
+
+    it('prevents 1-shot cheese on Stage 9 portrait Breach (0, 112) across all 16 fuse timings (+0t..+70t, auto-fuse) over 600 ticks', () => {
+      const stage = CAMPAIGN_STAGES[8]!;
+      for (const delay of BREACH_FUSE_DELAYS) {
+        const res = runPortraitSingleShot(stage, 'breach', 0, 112, {
+          simTicks: 600,
+          manualDelayTicks: delay,
+        });
+        const mode = delay === null ? 'auto-fuse' : `+${delay}t`;
+        const diag = `S9 breach (0,112) ${mode} hit=${res.hitBlockId} arm=${res.armedTick} max=${res.maxCollapse.toFixed(4)} end=${res.finalCollapse.toFixed(4)} frac=${res.fractures}`;
+        expect(res.hitBlockId, diag).not.toBeNull();
+        expect(res.armedTick, diag).not.toBeNull();
+        if (delay !== null) {
+          expect(res.detonatedManually, diag).toBe(true);
+        }
+        expect(res.maxCollapse, diag).toBeGreaterThanOrEqual(0.15);
+        expect(res.maxCollapse, diag).toBeLessThanOrEqual(0.65);
+        expect(res.finalCollapse, diag).toBeLessThanOrEqual(0.65);
+      }
+    }, 60_000);
+
+    it('prevents 1-shot cheese on Stage 9 portrait Breach aim perturbations (dx in {-5,0,+5} x dy in {105,112,120}) across key fuse timings over 600 ticks', () => {
+      const stage = CAMPAIGN_STAGES[8]!;
+      const fuseTimings: readonly (number | null)[] = [10, 35, 55, null];
+      for (const dx of [-5, 0, 5]) {
+        for (const dy of [105, 112, 120]) {
+          for (const delay of fuseTimings) {
+            const res = runPortraitSingleShot(stage, 'breach', dx, dy, {
+              simTicks: 600,
+              manualDelayTicks: delay,
+            });
+            const mode = delay === null ? 'auto-fuse' : `+${delay}t`;
+            const diag = `S9 breach perturb (${dx},${dy}) ${mode} hit=${res.hitBlockId} arm=${res.armedTick} max=${res.maxCollapse.toFixed(4)} end=${res.finalCollapse.toFixed(4)}`;
+            expect(res.hitBlockId, diag).not.toBeNull();
+            expect(res.armedTick, diag).not.toBeNull();
+            expect(res.maxCollapse, diag).toBeLessThan(0.78);
+          }
+        }
+      }
+    }, 60_000);
+
+    it('reaches >= 0.80 Par-2 Victory on Stage 9 with 2 portrait Breach shots on BOTH sides ([-15, 112] & [+15, 112]) across +25t and auto-fuse', () => {
+      const stage = CAMPAIGN_STAGES[8]!;
+      const modes: readonly (number | null)[] = [25, null];
+      for (const wingDx of [-15, 15]) {
+        for (const delay of modes) {
+          const seq = runPortraitSequence(stage, [
+            { kind: 'breach', dx: 0, dy: 112, simTicks: 360, manualDelayTicks: delay },
+            { kind: 'breach', dx: wingDx, dy: 112, simTicks: 360, manualDelayTicks: delay },
+          ]);
+          const mode = delay === null ? 'auto-fuse' : `+${delay}t`;
+          const diag = `S9 Par-2 breach wing=${wingDx} ${mode} s1=${seq.perShot[0]!.endCollapse.toFixed(4)} s2=${seq.finalCollapse.toFixed(4)}`;
+          expect(seq.perShot[0]!.maxCollapse, diag).toBeLessThanOrEqual(0.65);
+          expect(seq.perShot[0]!.endCollapse, diag).toBeLessThanOrEqual(0.65);
+          expect(seq.finalCollapse, diag).toBeGreaterThanOrEqual(stage.collapseThreshold);
+        }
+      }
+    }, 30_000);
+
+    it('strikes s4_ks_c and triggers genuine central conservatory collapse & ocean splashes on Stage 4 straight-down portrait Resonance pulls (T1_ORD_07 guard, 600 ticks)', () => {
+      const stage = CAMPAIGN_STAGES[3]!;
+      for (const dy of [85, 95, 110, 120, 130, 138]) {
+        const res = runPortraitSingleShot(stage, 'resonance', 0, dy, { simTicks: 600 });
+        const diag = `S4 resonance (0,${dy}) hit=${res.hitBlockId} max=${res.maxCollapse.toFixed(4)} end=${res.finalCollapse.toFixed(4)} frac=${res.fractures} spl=${res.splashes}`;
+        expect(res.hitBlockId, diag).toBe('s4_ks_c');
+        expect(res.fractures, diag).toBeGreaterThan(15);
+        expect(res.splashes, diag).toBeGreaterThanOrEqual(8);
+        expect(res.maxCollapse, diag).toBeGreaterThanOrEqual(0.15);
+        expect(res.maxCollapse, diag).toBeLessThanOrEqual(0.75);
+      }
+    }, 30_000);
+
+    it('prevents 1-shot cheese on Stage 4 portrait Breach (0, 110) across all 16 fuse timings (+0t..+70t, auto-fuse) over 600 ticks', () => {
+      const stage = CAMPAIGN_STAGES[3]!;
+      for (const delay of BREACH_FUSE_DELAYS) {
+        const res = runPortraitSingleShot(stage, 'breach', 0, 110, {
+          simTicks: 600,
+          manualDelayTicks: delay,
+        });
+        const mode = delay === null ? 'auto-fuse' : `+${delay}t`;
+        const diag = `S4 breach (0,110) ${mode} hit=${res.hitBlockId} arm=${res.armedTick} max=${res.maxCollapse.toFixed(4)} end=${res.finalCollapse.toFixed(4)} frac=${res.fractures}`;
+        expect(res.hitBlockId, diag).not.toBeNull();
+        expect(res.armedTick, diag).not.toBeNull();
+        if (delay !== null) {
+          expect(res.detonatedManually, diag).toBe(true);
+        }
+        expect(res.maxCollapse, diag).toBeGreaterThanOrEqual(0.15);
+        expect(res.maxCollapse, diag).toBeLessThanOrEqual(0.65);
+        expect(res.finalCollapse, diag).toBeLessThanOrEqual(0.65);
+      }
+    }, 60_000);
+
+    it('prevents 1-shot cheese on Stage 4 portrait Breach aim perturbations across +35t and auto-fuse over 600 ticks', () => {
+      const stage = CAMPAIGN_STAGES[3]!;
+      const pulls: Array<[number, number]> = [
+        [-5, 110],
+        [5, 110],
+        [0, 105],
+        [0, 125],
+      ];
+      for (const [dx, dy] of pulls) {
+        for (const delay of [35, null] as const) {
+          const res = runPortraitSingleShot(stage, 'breach', dx, dy, {
+            simTicks: 600,
+            manualDelayTicks: delay,
+          });
+          const mode = delay === null ? 'auto-fuse' : `+${delay}t`;
+          const diag = `S4 breach perturb (${dx},${dy}) ${mode} hit=${res.hitBlockId} arm=${res.armedTick} max=${res.maxCollapse.toFixed(4)} end=${res.finalCollapse.toFixed(4)}`;
+          expect(res.hitBlockId, diag).not.toBeNull();
+          expect(res.armedTick, diag).not.toBeNull();
+          expect(res.maxCollapse, diag).toBeLessThan(0.8);
+        }
+      }
+    }, 30_000);
+
+    it('prevents 1-shot cheese on Stage 4 portrait Slug (0, 110) over 600 ticks while delivering genuine central collapse', () => {
+      const stage = CAMPAIGN_STAGES[3]!;
+      const res = runPortraitSingleShot(stage, 'slug', 0, 110, { simTicks: 600 });
+      const diag = `S4 slug (0,110) hit=${res.hitBlockId} max=${res.maxCollapse.toFixed(4)} end=${res.finalCollapse.toFixed(4)} frac=${res.fractures}`;
+      expect(res.hitBlockId, diag).not.toBeNull();
+      expect(res.maxCollapse, diag).toBeGreaterThanOrEqual(0.15);
+      expect(res.maxCollapse, diag).toBeLessThanOrEqual(0.75);
+    }, 30_000);
+
+    it('reaches >= 0.80 Par-2 Breach Victory on BOTH sides ([-24, 110] & [+24, 110]) and 3-Shot Resonance Victory on Stage 4', () => {
+      const stage = CAMPAIGN_STAGES[3]!;
+      for (const wingDx of [-24, 24]) {
+        for (const delay of [25, null] as const) {
+          const seq = runPortraitSequence(stage, [
+            { kind: 'breach', dx: 0, dy: 110, simTicks: 360, manualDelayTicks: delay },
+            { kind: 'breach', dx: wingDx, dy: 110, simTicks: 360, manualDelayTicks: delay },
+          ]);
+          const mode = delay === null ? 'auto-fuse' : `+${delay}t`;
+          const diag = `S4 Par-2 breach wing=${wingDx} ${mode} s1=${seq.perShot[0]!.endCollapse.toFixed(4)} s2=${seq.finalCollapse.toFixed(4)}`;
+          expect(seq.perShot[0]!.maxCollapse, diag).toBeLessThanOrEqual(0.65);
+          expect(seq.perShot[0]!.endCollapse, diag).toBeLessThanOrEqual(0.65);
+          expect(seq.finalCollapse, diag).toBeGreaterThanOrEqual(stage.collapseThreshold);
+        }
+      }
+
+      const resSeq = runPortraitSequence(stage, [
+        { kind: 'resonance', dx: 0, dy: 110, simTicks: 360 },
+        { kind: 'resonance', dx: -24, dy: 110, simTicks: 360 },
+        { kind: 'resonance', dx: 24, dy: 110, simTicks: 360 },
+      ]);
+      expect(resSeq.perShot[0]!.endCollapse).toBeLessThanOrEqual(0.75);
+      expect(resSeq.totalFractures).toBeGreaterThan(20);
+      expect(resSeq.finalCollapse).toBeGreaterThanOrEqual(stage.collapseThreshold);
+    }, 30_000);
   });
 });

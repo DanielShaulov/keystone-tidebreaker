@@ -334,25 +334,26 @@ export class VfxSystem {
       toneMapped: false,
     });
 
-    const arcBeadGeo = new THREE.OctahedronGeometry(0.15, 1);
+    const arcBeadGeo = new THREE.OctahedronGeometry(0.22, 1);
     const arcBeadMat = new THREE.MeshBasicMaterial({
       name: 'vfx_arc_bead_mat',
       color: 0xffffff,
       toneMapped: false,
       transparent: true,
-      opacity: 0.92,
+      opacity: 0.94,
       depthWrite: false,
     });
 
-    const reticleGeo = new THREE.TorusGeometry(0.62, 0.055, 6, 20);
+    const reticleGeo = new THREE.TorusGeometry(1.18, 0.115, 6, 20);
     const reticleMat = new THREE.MeshBasicMaterial({
       name: 'vfx_reticle_mat',
-      color: new THREE.Color().setRGB(2.6, 1.35, 0.35),
+      color: new THREE.Color().setRGB(3.6, 1.32, 0.08),
       toneMapped: false,
       transparent: true,
-      opacity: 0.92,
+      opacity: 0.94,
       side: THREE.DoubleSide,
       depthWrite: false,
+      depthTest: false,
     });
 
     const initInstanced = (
@@ -1429,14 +1430,19 @@ export class VfxSystem {
     }
 
     const totalPoints = points.length;
-    const sampleCount = Math.min(ARC_BEAD_CAP, totalPoints);
+    // Skip first 2 near-lens points (at launchOrigin, 3.2m from camera) on full trajectories
+    // so beads emerge cleanly above the bottom ordnance dock without giant perspective flare.
+    const startIdx = totalPoints >= 6 ? 2 : 0;
+    const spanCount = totalPoints - startIdx;
+    const sampleCount = Math.min(22, ARC_BEAD_CAP, spanCount);
     let beadIdx = 0;
 
     for (let s = 0; s < sampleCount; s++) {
       const srcIdx =
         sampleCount === 1
-          ? 0
-          : Math.min(totalPoints - 1, Math.round((s / (sampleCount - 1)) * (totalPoints - 1)));
+          ? startIdx
+          : startIdx +
+            Math.min(spanCount - 1, Math.round((s / (sampleCount - 1)) * (spanCount - 1)));
       const pt = points[srcIdx];
       if (!isFiniteVec3(pt)) continue;
 
@@ -1455,6 +1461,7 @@ export class VfxSystem {
       this.reticleMesh.position.set(hitPoint.x, hitPoint.y, hitPoint.z);
 
       // Orient reticle local +Z along incoming trajectory tangent so it faces the shooter
+      // and pull slightly forward along the incoming ray so the ring never clips half-inside the struck masonry.
       let tangentSet = false;
       for (let i = totalPoints - 1; i >= 0; i--) {
         const prev = points[i];
@@ -1472,6 +1479,7 @@ export class VfxSystem {
             this.tmpQuat.setFromUnitVectors(this.tmpUpZ, this.tmpDir);
           }
           this.reticleMesh.quaternion.copy(this.tmpQuat);
+          this.reticleMesh.position.addScaledVector(this.tmpDir, 0.55);
           tangentSet = true;
           break;
         }
@@ -1499,8 +1507,9 @@ export class VfxSystem {
     this.tmpQuat.identity();
     for (let i = 0; i < count; i++) {
       const t = count > 1 ? i / (count - 1) : 0;
-      const pulse = 0.85 + 0.35 * (0.5 + 0.5 * Math.sin(t * 14.0 - this.elapsedTime * 8.5));
-      const radiusScale = (0.75 + 0.45 * (1 - t * 0.35)) * pulse;
+      const pulse = 0.9 + 0.2 * (0.5 + 0.5 * Math.sin(t * 14.0 - this.elapsedTime * 8.5));
+      // Taper small near the camera (t=0) and larger at the tower (t=1) to keep screen size ~9–11px uniform
+      const radiusScale = (0.14 + 0.89 * t) * pulse;
 
       this.tmpPos.set(
         this.arcPositions[i * 3]!,
@@ -1511,10 +1520,11 @@ export class VfxSystem {
       this.tmpMat.compose(this.tmpPos, this.tmpQuat, this.tmpScale);
       this.arcBeadMesh.setMatrixAt(i, this.tmpMat);
 
-      // HDR turquoise-gold -> warm-amber gradient along arc
-      const r = 0.55 + t * 2.15;
-      const g = 2.05 - t * 0.7;
-      const b = 1.85 - t * 1.45;
+      // Saturated HDR electric-cyan -> turquoise -> molten-amber gradient (min channel <= 0.56, never clips white)
+      const invT = 1 - t;
+      const r = 0.03 + t * t * t * 3.17;
+      const g = 1.75 - t * 0.6;
+      const b = 2.65 * invT * invT + 0.08;
       this.tmpColor.setRGB(r, g, b);
       this.arcBeadMesh.setColorAt(i, this.tmpColor);
     }

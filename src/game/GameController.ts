@@ -42,6 +42,7 @@ import {
   BlockBatchRenderer,
   disposeGeometryCache,
   onGeometryCacheContextLost,
+  pruneGeometryCache,
 } from '../render/ArchitecturalGeometry';
 import type { MaterialSet } from '../render/ProceduralMaterials';
 import type { HudCallbacks, HudStageSummary, HudState } from '../ui/HudManager';
@@ -64,7 +65,8 @@ export interface SceneManagerLike {
   setShadowFocus(targetY: number, halfExtent?: number): void;
   render(dt: number): void;
   getRenderStats(): RenderStats;
-  isGpuBusy?: () => boolean;
+  isGpuBusy?: (urgent?: boolean) => boolean;
+  isSoftwareProfileActive?: () => boolean;
   getPixelRatio?: () => number;
   resetFrameTiming?: () => void;
   dispose(): void;
@@ -75,8 +77,10 @@ export interface CameraRigLike {
   resetOrbit(yaw?: number, pitch?: number, snap?: boolean): void;
   orbitByDelta(dx: number, dy: number): void;
   addTrauma(amount: number): void;
-  setCollapseCam(active: boolean, focusPoint?: Vec3): void;
+  setCollapseCam(active: boolean, focusPoint?: Vec3, snap?: boolean): void;
   getLaunchOrigin(out?: THREE.Vector3): THREE.Vector3;
+  getYaw?: () => number;
+  getPitch?: () => number;
   update(dt: number): void;
 }
 
@@ -149,6 +153,7 @@ export interface AudioEngineLike {
 export interface HudManagerLike {
   update(state: HudState): void;
   showToast(message: string, durationMs?: number): void;
+  clearToast?: () => void;
   openStageSelect(): void;
   closeStageSelect(): void;
   isStageSelectOpen(): boolean;
@@ -201,6 +206,7 @@ export interface GameControllerDeps {
   createGameLoop: (callbacks: GameLoopCallbacks) => GameLoopLike;
   createBlockBatch?: (blocks: readonly BlockSpec[], materials: MaterialSetLike) => BlockBatchLike;
   onGeometryCacheContextLost?: () => void;
+  pruneGeometryCache?: (maxEntries?: number) => number;
   disposeGeometryCache?: () => void;
 }
 
@@ -614,6 +620,7 @@ export class GameController {
     materials: MaterialSetLike,
   ) => BlockBatchLike;
   private readonly onGeometryCacheContextLostFn: () => void;
+  private readonly pruneGeometryCacheFn: (maxEntries?: number) => number;
   private readonly disposeGeometryCacheFn: () => void;
   private readonly projectileRenderer: ProjectileRenderer;
 
@@ -675,11 +682,25 @@ export class GameController {
   private collapseCamActive = false;
   private hitstopCooldownSec = 0;
   private shotSimElapsedSec = 0;
+  private shotFrameElapsedSec = 0;
+  private shotWallStartMs: number | null = null;
+  private wallPauseStartMs: number | null = null;
+  private pausedWallAccumMs = 0;
+  private visibilityPaused = false;
+  private contextLostPaused = false;
   private lastCollapseAdvanceSec = 0;
+  private hasActiveAboveWaterMotion = false;
   private victoryGraceSec = -1;
+  private victoryGraceStartWallMs: number | null = null;
   private activeProjectileCount = 0;
   private renderSimTime = 0;
   private latestAimState: SlingshotAimState | null = null;
+  private aimPreviewVisible = false;
+  private renderDirty = false;
+  private orbitRenderUrgentSec = 0;
+  private lastRenderedYaw = Number.NaN;
+  private lastRenderedPitch = Number.NaN;
+  private hasRenderedInitialFrame = false;
   private disposed = false;
 
   constructor(deps: GameControllerDeps) {
@@ -699,6 +720,7 @@ export class GameController {
       ((blocks, mats) => new BlockBatchRenderer(blocks, mats as MaterialSet));
     this.onGeometryCacheContextLostFn =
       deps.onGeometryCacheContextLost ?? onGeometryCacheContextLost;
+    this.pruneGeometryCacheFn = deps.pruneGeometryCache ?? pruneGeometryCache;
     this.disposeGeometryCacheFn = deps.disposeGeometryCache ?? disposeGeometryCache;
 
     this.projectileRenderer = new ProjectileRenderer(this.sceneManager.scene);
@@ -746,13 +768,13 @@ export class GameController {
           this.cancelAimPreview();
           this.input.setAimingEnabled(false);
         } else {
-          this.input.setAimingEnabled(this.phase === 'aiming' && this.shotsRemaining > 0);
+          this.input.setAimingEnabled(this.canAimNow());
         }
       },
     });
 
     this.input = deps.createInput({
-      onFirstGesture: () => {
+      onUserGesture: () => {
         this.audio.unlock();
       },
       onOrbitDelta: (dx, dy) => {
@@ -760,6 +782,22 @@ export class GameController {
           return;
         }
         this.cameraRig.orbitByDelta(dx, dy);
+        this.renderDirty = true;
+        this.orbitRenderUrgentSec = 0.35;
+      },
+      onOrbitEnd: () => {
+        if (this.hud.isStageSelectOpen()) {
+          return;
+        }
+        this.renderDirty = true;
+        this.orbitRenderUrgentSec = 0.35;
+        if (this.canRenderNow() && this.sceneManager.isSoftwareProfileActive?.()) {
+          this.cameraRig.update(0.1);
+          this.cameraRig.update(0.1);
+          this.sceneManager.render(0);
+          this.renderDirty = false;
+          this.syncLastRenderedCameraPose();
+        }
       },
       onAimStart: (aim) => {
         this.handleAimUpdate(aim);
@@ -779,6 +817,12 @@ export class GameController {
         }
       },
       onSelectOrdnanceSlot: (slotIndex) => {
+        if (
+          this.hud.isStageSelectOpen() ||
+          (this.phase !== 'aiming' && this.phase !== 'simulating')
+        ) {
+          return;
+        }
         const kind = ORDNANCE_SLOTS[slotIndex];
         if (kind) {
           this.selectOrdnance(kind);
@@ -795,7 +839,7 @@ export class GameController {
         }
       },
       onResetKey: () => {
-        if (this.phase !== 'title') {
+        if (this.phase !== 'title' && !this.hud.isStageSelectOpen()) {
           this.resetStage();
         }
       },
@@ -813,8 +857,23 @@ export class GameController {
       onFixedStep: (fixedDt, simTime) => this.handleFixedStep(fixedDt, simTime),
       onRender: (alpha, frameDt, renderSimTime) => this.handleRender(alpha, frameDt, renderSimTime),
       onVisibilityChange: (hidden) => {
-        if (!hidden) {
+        this.visibilityPaused = hidden;
+        if (hidden) {
+          this.beginWallPause();
+          this.cancelAimPreview();
+          this.input.setAimingEnabled(false);
+        } else {
+          this.endWallPause();
           this.sceneManager.resetFrameTiming?.();
+          if (this.canAimNow()) {
+            this.input.setAimingEnabled(true);
+          }
+          if (this.renderDirty && this.canRenderNow()) {
+            this.cameraRig.update(0);
+            this.sceneManager.render(0);
+            this.renderDirty = false;
+            this.syncLastRenderedCameraPose();
+          }
         }
         this.audio.handleVisibilityChange(hidden);
       },
@@ -868,18 +927,40 @@ export class GameController {
     if (this.disposed) {
       return;
     }
+    this.hasRenderedInitialFrame = true;
     this.cameraRig.update(0);
     this.ocean.update(0, this.sceneManager.getSunDirection(this.tmpSunDir));
     this.vfx.update(0, 0);
     this.sceneManager.render(0);
+    this.renderDirty = false;
+    this.syncLastRenderedCameraPose();
   }
 
   public setViewport(viewport: ViewportInfo): void {
+    const nextWidth = Math.max(1, Math.round(viewport.width));
+    const nextHeight = Math.max(1, Math.round(viewport.height));
+    const nextDpr = clamp(viewport.dpr, 0.5, MAX_DPR);
+    const changed =
+      nextWidth !== this.viewport.width ||
+      nextHeight !== this.viewport.height ||
+      Math.abs(nextDpr - this.viewport.dpr) > 1e-4;
     this.viewport = {
-      width: Math.max(1, Math.round(viewport.width)),
-      height: Math.max(1, Math.round(viewport.height)),
-      dpr: clamp(viewport.dpr, 1, MAX_DPR),
+      width: nextWidth,
+      height: nextHeight,
+      dpr: nextDpr,
     };
+    if (changed) {
+      // SceneManager.resize() clears the WebGL drawing buffer via composer.setSize();
+      // flush immediately when active so a cleared backbuffer is never left blank behind
+      // a stale pre-resize software-WebGL GPU fence, or stay dirty until resume if paused.
+      this.renderDirty = true;
+      if (this.canRenderNow()) {
+        this.cameraRig.update(0);
+        this.sceneManager.render(0);
+        this.renderDirty = false;
+        this.syncLastRenderedCameraPose();
+      }
+    }
   }
 
   public startGame(): void {
@@ -888,8 +969,17 @@ export class GameController {
     }
     this.audio.unlock();
     this.phase = 'aiming';
-    this.input.setAimingEnabled(this.shotsRemaining > 0);
+    this.cameraRig.setCollapseCam(false, undefined, true);
+    this.cameraRig.resetOrbit(0.42, 0.28, true);
+    this.renderDirty = true;
+    this.input.setAimingEnabled(this.canAimNow());
     this.pushHudState();
+    if (this.canRenderNow()) {
+      this.cameraRig.update(0);
+      this.sceneManager.render(0);
+      this.renderDirty = false;
+      this.syncLastRenderedCameraPose();
+    }
   }
 
   public loadCampaignStage(index: number, nextPhase: GamePhase = 'aiming'): void {
@@ -985,7 +1075,12 @@ export class GameController {
   }
 
   public detonateBreach(): boolean {
-    if (this.disposed) {
+    if (
+      this.disposed ||
+      this.contextLostPaused ||
+      this.visibilityPaused ||
+      this.phase !== 'simulating'
+    ) {
       return false;
     }
     const detonated = this.physics.detonateActiveBreach();
@@ -1011,6 +1106,10 @@ export class GameController {
     if (this.disposed) {
       return;
     }
+    this.contextLostPaused = true;
+    this.beginWallPause();
+    this.cancelAimPreview();
+    this.input.setAimingEnabled(false);
     this.gameLoop.setPaused(true);
     this.materials.onContextLost();
     this.onGeometryCacheContextLostFn();
@@ -1023,11 +1122,22 @@ export class GameController {
     if (this.disposed) {
       return;
     }
+    this.contextLostPaused = false;
+    this.endWallPause();
     this.materials.markTexturesNeedsUpdate();
     this.activeBlockBatch?.onContextRestored();
     this.vfx.onContextRestored();
     this.gameLoop.setPaused(false);
-    this.sceneManager.render(0);
+    if (this.canAimNow()) {
+      this.input.setAimingEnabled(true);
+    }
+    this.renderDirty = true;
+    if (!this.visibilityPaused) {
+      this.cameraRig.update(0);
+      this.sceneManager.render(0);
+      this.renderDirty = false;
+      this.syncLastRenderedCameraPose();
+    }
     this.hud.showToast('Graphics Restored', 1800);
   }
 
@@ -1155,18 +1265,27 @@ export class GameController {
     this.collapseCamActive = false;
     this.hitstopCooldownSec = 0;
     this.shotSimElapsedSec = 0;
+    this.shotFrameElapsedSec = 0;
+    this.shotWallStartMs = null;
     this.lastCollapseAdvanceSec = 0;
+    this.hasActiveAboveWaterMotion = false;
     this.victoryGraceSec = -1;
+    this.victoryGraceStartWallMs = null;
     this.activeProjectileCount = 0;
     this.renderSimTime = 0;
     this.latestAimState = null;
+    this.aimPreviewVisible = false;
+    this.renderDirty = true;
+    this.orbitRenderUrgentSec = 0;
 
     // Exact M3 §3 stage-switch cleanup sequence
+    this.hud.clearToast?.();
     this.vfx.reset();
     this.ocean.resetRipples();
     this.projectileRenderer.reset();
     this.activeBlockBatch?.dispose();
     this.activeBlockBatch = null;
+    this.pruneGeometryCacheFn(200);
 
     this.physics.loadStage(stage);
     this.activeBlockBatch = this.createBlockBatchFn(stage.blocks, this.materials);
@@ -1178,7 +1297,7 @@ export class GameController {
     this.ocean.setFoundationRadius(computeStageFoundationRadius(stage));
     this.sceneManager.setShadowFocus(stage.cameraTargetY, computeShadowHalfExtent(stage.blocks));
 
-    this.cameraRig.setCollapseCam(false);
+    this.cameraRig.setCollapseCam(false, undefined, true);
     this.cameraRig.setFraming(stage.cameraTargetY, stage.cameraDistance, true);
     this.cameraRig.resetOrbit(0.42, 0.28, true);
 
@@ -1187,12 +1306,21 @@ export class GameController {
 
     // Always disable first so Reset / debug.loadStage mid-slingshot-drag cleanly cancels & releases capture
     this.input.setAimingEnabled(false);
-    const canAim =
-      this.phase === 'aiming' && this.shotsRemaining > 0 && !this.hud.isStageSelectOpen();
-    if (canAim) {
+    if (this.canAimNow()) {
       this.input.setAimingEnabled(true);
     }
     this.pushHudState();
+
+    // Flush the freshly loaded stage frame immediately after boot so Reset and stage switches
+    // never display a stale pre-reset canvas behind software-renderer GPU fences.
+    if (this.canRenderNow()) {
+      this.cameraRig.update(0);
+      this.ocean.update(0, this.sceneManager.getSunDirection(this.tmpSunDir));
+      this.vfx.update(0, 0);
+      this.sceneManager.render(0);
+      this.renderDirty = false;
+      this.syncLastRenderedCameraPose();
+    }
   }
 
   private initPoseBuffers(blocks: readonly BlockSpec[]): void {
@@ -1234,14 +1362,45 @@ export class GameController {
     }
   }
 
+  private canAimNow(): boolean {
+    return (
+      !this.disposed &&
+      this.phase === 'aiming' &&
+      this.shotsRemaining > 0 &&
+      this.collapseRatio < this.currentStage.collapseThreshold &&
+      !this.hud.isStageSelectOpen() &&
+      !this.contextLostPaused &&
+      !this.visibilityPaused
+    );
+  }
+
+  private canRenderNow(): boolean {
+    return (
+      this.hasRenderedInitialFrame &&
+      !this.disposed &&
+      !this.contextLostPaused &&
+      !this.visibilityPaused
+    );
+  }
+
   private handleAimUpdate(aim: SlingshotAimState): void {
-    if (this.disposed || this.phase !== 'aiming' || this.shotsRemaining <= 0) {
+    if (!this.canAimNow()) {
       this.cancelAimPreview();
       return;
     }
     this.latestAimState = aim;
     if (aim.power < LAUNCH_MIN_POWER) {
+      const wasVisible = this.aimPreviewVisible;
       this.vfx.updateTrajectoryPreview([], null, false);
+      if (wasVisible) {
+        this.aimPreviewVisible = false;
+        this.renderDirty = true;
+        if (this.canRenderNow()) {
+          this.sceneManager.render(0);
+          this.renderDirty = false;
+          this.syncLastRenderedCameraPose();
+        }
+      }
       return;
     }
 
@@ -1257,22 +1416,35 @@ export class GameController {
       this.tmpLaunchVel,
     );
     const pred = this.physics.predictTrajectory(this.selectedOrdnance, this.tmpOriginVec3, vel, 90);
+    const becameVisible = !this.aimPreviewVisible;
+    this.aimPreviewVisible = true;
     this.vfx.updateTrajectoryPreview(pred.points, pred.hitPoint, true);
+    this.renderDirty = true;
+    if (becameVisible && this.canRenderNow()) {
+      this.sceneManager.render(0);
+      this.renderDirty = false;
+      this.syncLastRenderedCameraPose();
+    }
   }
 
   private cancelAimPreview(): void {
     this.latestAimState = null;
+    const wasVisible = this.aimPreviewVisible;
+    this.aimPreviewVisible = false;
     this.vfx.updateTrajectoryPreview([], null, false);
+    if (wasVisible) {
+      this.renderDirty = true;
+      if (this.canRenderNow()) {
+        this.sceneManager.render(0);
+        this.renderDirty = false;
+        this.syncLastRenderedCameraPose();
+      }
+    }
   }
 
   private handleSlingshotLaunch(aim: SlingshotAimState): void {
     this.cancelAimPreview();
-    if (
-      this.disposed ||
-      this.phase !== 'aiming' ||
-      this.shotsRemaining <= 0 ||
-      aim.power < LAUNCH_MIN_POWER
-    ) {
+    if (!this.canAimNow() || aim.power < LAUNCH_MIN_POWER) {
       return;
     }
 
@@ -1298,9 +1470,15 @@ export class GameController {
     this.phase = 'simulating';
     this.allSettled = false;
     this.shotSimElapsedSec = 0;
+    this.shotFrameElapsedSec = 0;
+    this.shotWallStartMs = this.nowActiveWallMs();
     this.lastCollapseAdvanceSec = 0;
+    this.hasActiveAboveWaterMotion = false;
+    this.victoryGraceSec = -1;
+    this.victoryGraceStartWallMs = null;
     this.prevCollapseWindowRatio = this.collapseRatio;
     this.activeProjectileCount = 1;
+    this.renderDirty = true;
     this.input.setAimingEnabled(false);
 
     this.audio.playLaunch(this.selectedOrdnance);
@@ -1319,11 +1497,15 @@ export class GameController {
     this.prevBlockPos.set(this.currBlockPos);
     this.prevBlockRot.set(this.currBlockRot);
 
+    let hasMovingAboveWaterBody = false;
     for (let i = 0; i < out.poses.length; i++) {
       const pose = out.poses[i]!;
       const idx = this.blockIdToIndex.get(pose.id);
       if (idx === undefined || this.blockIsStatic[idx] === 1) {
         continue;
+      }
+      if (!pose.sleeping && pose.submergedRatio < 0.25 && pose.linearSpeed >= 0.35) {
+        hasMovingAboveWaterBody = true;
       }
       const p3 = idx * 3;
       this.currBlockPos[p3] = pose.position.x;
@@ -1341,11 +1523,34 @@ export class GameController {
     this.activeProjectileCount = out.projectilePoses.length;
     this.activeBodiesCount = out.activeBodiesCount;
     this.allSettled = out.allSettled;
+    this.hasActiveAboveWaterMotion = hasMovingAboveWaterBody;
 
-    if (out.collapseRatio > this.collapseRatio + 0.005) {
+    const hasCollapseAdvance = out.collapseRatio > this.collapseRatio + 0.005;
+    if (
+      hasCollapseAdvance ||
+      hasMovingAboveWaterBody ||
+      out.fractures.length > 0 ||
+      out.explosions.length > 0
+    ) {
       this.lastCollapseAdvanceSec = this.shotSimElapsedSec;
     }
+    const prevCollapseRatio = this.collapseRatio;
     this.collapseRatio = clamp(Number.isFinite(out.collapseRatio) ? out.collapseRatio : 0, 0, 1);
+    if (this.phase === 'aiming') {
+      const threshold = this.currentStage.collapseThreshold;
+      if (this.collapseRatio >= threshold) {
+        if (prevCollapseRatio < threshold || this.aimPreviewVisible) {
+          this.cancelAimPreview();
+        }
+        this.input.setAimingEnabled(false);
+      } else if (prevCollapseRatio >= threshold) {
+        this.victoryGraceSec = -1;
+        this.victoryGraceStartWallMs = null;
+        if (this.canAimNow()) {
+          this.input.setAimingEnabled(true);
+        }
+      }
+    }
 
     // Event fanout: impacts -> audio + VFX + trauma
     for (let i = 0; i < out.impacts.length; i++) {
@@ -1428,7 +1633,7 @@ export class GameController {
         this.cameraRig.setCollapseCam(true, this.tmpCollapseFocus);
         this.cameraRig.addTrauma(0.32);
         this.collapseCamActive = true;
-        this.collapseCamRemainingSec = 1.65;
+        this.collapseCamRemainingSec = this.sceneManager.isSoftwareProfileActive?.() ? 0.25 : 1.65;
         this.collapseCamCooldownSec = 2.8;
         this.prevCollapseWindowRatio = this.collapseRatio;
         this.hud.showToast('Collapse Cam', 1400);
@@ -1458,6 +1663,7 @@ export class GameController {
       return;
     }
 
+    const prevRenderSimTime = this.renderSimTime;
     this.renderSimTime = renderSimTime;
     const realDt = clamp(Number.isFinite(frameDt) ? frameDt : 0, 0, 0.1);
 
@@ -1470,17 +1676,23 @@ export class GameController {
     }
     if (this.collapseCamRemainingSec > 0) {
       this.collapseCamRemainingSec = Math.max(0, this.collapseCamRemainingSec - realDt);
-      if (this.collapseCamRemainingSec <= 0 && this.collapseCamActive) {
+      if (this.collapseCamRemainingSec <= 1e-6 && this.collapseCamActive) {
+        this.collapseCamRemainingSec = 0;
         this.collapseCamActive = false;
         this.cameraRig.setCollapseCam(false);
       }
     }
     if (!this.collapseCamActive && this.gameLoop.getTimeScale() < 1.0) {
-      this.gameLoop.setTimeScale(Math.min(1.0, this.gameLoop.getTimeScale() + realDt * 1.8));
+      const rampRate = this.sceneManager.isSoftwareProfileActive?.() ? 3.6 : 1.8;
+      this.gameLoop.setTimeScale(Math.min(1.0, this.gameLoop.getTimeScale() + realDt * rampRate));
     }
 
-    // Advance state machine settling & win/defeat checks in real time
-    this.updatePhaseTimers(realDt);
+    const isHitstopFrozen =
+      this.gameLoop.getHitstopRemaining() > 0 && renderSimTime <= prevRenderSimTime + 1e-9;
+    const simDt = isHitstopFrozen ? 0 : realDt * this.gameLoop.getTimeScale();
+
+    // Advance state machine settling & win/defeat checks (shot elapsed tracks physics sim time)
+    this.updatePhaseTimers(realDt, simDt);
 
     // Camera & keyboard orbit
     this.input.update(realDt);
@@ -1535,33 +1747,81 @@ export class GameController {
     }
 
     this.projectileRenderer.render(alpha, this.renderSimTime);
-    if (!this.sceneManager.isGpuBusy?.()) {
-      this.sceneManager.render(realDt);
+    const yaw = this.cameraRig.getYaw?.() ?? Number.NaN;
+    const pitch = this.cameraRig.getPitch?.() ?? Number.NaN;
+    const cameraPoseDirty =
+      this.phase !== 'title' &&
+      !this.collapseCamActive &&
+      Number.isFinite(yaw) &&
+      Number.isFinite(pitch) &&
+      (!Number.isFinite(this.lastRenderedYaw) ||
+        !Number.isFinite(this.lastRenderedPitch) ||
+        Math.abs(yaw - this.lastRenderedYaw) > 0.004 ||
+        Math.abs(pitch - this.lastRenderedPitch) > 0.004);
+    const urgentRender = this.renderDirty || cameraPoseDirty || this.orbitRenderUrgentSec > 0;
+    if (this.sceneManager.isGpuBusy?.(urgentRender)) {
+      return;
+    }
+    this.sceneManager.render(realDt);
+    this.renderDirty = false;
+    this.syncLastRenderedCameraPose();
+    if (this.orbitRenderUrgentSec > 0) {
+      this.orbitRenderUrgentSec = Math.max(0, this.orbitRenderUrgentSec - realDt);
     }
   }
 
-  private updatePhaseTimers(realDt: number): void {
+  private syncLastRenderedCameraPose(): void {
+    const yaw = this.cameraRig.getYaw?.();
+    const pitch = this.cameraRig.getPitch?.();
+    this.lastRenderedYaw = typeof yaw === 'number' && Number.isFinite(yaw) ? yaw : Number.NaN;
+    this.lastRenderedPitch = typeof pitch === 'number' && Number.isFinite(pitch) ? pitch : Number.NaN;
+  }
+
+  private updatePhaseTimers(realDt: number, simDt: number): void {
     if (this.phase === 'simulating') {
-      this.shotSimElapsedSec += realDt;
+      this.shotSimElapsedSec += simDt;
+      this.shotFrameElapsedSec += realDt;
     }
+
+    const activeNowWallMs = this.nowActiveWallMs();
 
     // 1. Victory check (either in simulating or late-cascading aiming)
     if (
       (this.phase === 'simulating' || this.phase === 'aiming') &&
       this.collapseRatio >= this.currentStage.collapseThreshold
     ) {
-      if (this.victoryGraceSec < 0) {
-        this.victoryGraceSec = 1.0;
+      const victoryGraceTargetSec = this.sceneManager.isSoftwareProfileActive?.() ? 0.35 : 1.0;
+      if (this.victoryGraceSec < 0 || this.victoryGraceStartWallMs === null) {
+        this.victoryGraceSec = victoryGraceTargetSec;
+        this.victoryGraceStartWallMs = activeNowWallMs;
       } else {
-        this.victoryGraceSec = Math.max(0, this.victoryGraceSec - realDt);
+        this.victoryGraceSec = Math.max(
+          0,
+          Math.min(this.victoryGraceSec, victoryGraceTargetSec) - realDt,
+        );
       }
 
-      if (this.victoryGraceSec <= 0 || this.allSettled || this.collapseRatio >= 0.95) {
+      const victoryGraceWallElapsedSec =
+        activeNowWallMs > this.victoryGraceStartWallMs
+          ? (activeNowWallMs - this.victoryGraceStartWallMs) / 1000
+          : 0;
+
+      if (
+        this.victoryGraceSec <= 0 ||
+        victoryGraceWallElapsedSec >= victoryGraceTargetSec ||
+        this.allSettled ||
+        this.collapseRatio >= 0.95
+      ) {
         this.finalizeVictory();
       }
       return;
     } else {
+      const wasInVictoryGrace = this.victoryGraceSec >= 0 || this.victoryGraceStartWallMs !== null;
       this.victoryGraceSec = -1;
+      this.victoryGraceStartWallMs = null;
+      if (wasInVictoryGrace && this.canAimNow()) {
+        this.input.setAimingEnabled(true);
+      }
     }
 
     // 2. End-of-shot transition (simulating -> aiming or defeat)
@@ -1572,34 +1832,78 @@ export class GameController {
       return;
     }
 
-    const collapseQuiet = this.shotSimElapsedSec - this.lastCollapseAdvanceSec >= 0.85;
+    const activePreCollapseTopple = this.activeBodiesCount > 0 && this.collapseRatio < 0.05;
+    const collapseQuiet =
+      !activePreCollapseTopple &&
+      !this.hasActiveAboveWaterMotion &&
+      this.shotSimElapsedSec - this.lastCollapseAdvanceSec >= 0.85;
+    const activelyTopplingOrCollapsing =
+      this.hasActiveAboveWaterMotion ||
+      (this.shotSimElapsedSec - this.lastCollapseAdvanceSec < 0.85 &&
+        (this.collapseRatio > 0 || activePreCollapseTopple)) ||
+      (activePreCollapseTopple && this.shotSimElapsedSec < 2.5);
+    const wallElapsedSec =
+      this.shotWallStartMs !== null && activeNowWallMs > this.shotWallStartMs
+        ? (activeNowWallMs - this.shotWallStartMs) / 1000
+        : 0;
 
     if (this.shotsRemaining > 0) {
       if (
         this.allSettled ||
         (collapseQuiet && this.shotSimElapsedSec >= 2.2) ||
-        this.shotSimElapsedSec >= 6.5
+        this.shotSimElapsedSec >= 6.5 ||
+        (collapseQuiet && this.shotFrameElapsedSec >= 1.2 && wallElapsedSec >= 4.5) ||
+        (!activelyTopplingOrCollapsing && this.shotSimElapsedSec >= 1.5 && wallElapsedSec >= 9.0) ||
+        (this.shotSimElapsedSec >= 1.5 && wallElapsedSec >= 22.0)
       ) {
         this.collapseCamActive = false;
         this.collapseCamRemainingSec = 0;
+        this.shotWallStartMs = null;
         this.cameraRig.setCollapseCam(false);
         this.gameLoop.setTimeScale(1.0);
         this.phase = 'aiming';
-        this.input.setAimingEnabled(!this.hud.isStageSelectOpen());
+        this.input.setAimingEnabled(this.canAimNow());
         this.pushHudState();
       }
     } else if (
       this.allSettled ||
       (collapseQuiet && this.shotSimElapsedSec >= 4.0) ||
-      this.shotSimElapsedSec >= 7.5
+      this.shotSimElapsedSec >= 7.5 ||
+      (collapseQuiet && this.shotFrameElapsedSec >= 2.0 && wallElapsedSec >= 6.5) ||
+      (!activelyTopplingOrCollapsing && this.shotSimElapsedSec >= 2.0 && wallElapsedSec >= 10.5) ||
+      (this.shotSimElapsedSec >= 2.0 && wallElapsedSec >= 26.0)
     ) {
       this.collapseCamActive = false;
       this.collapseCamRemainingSec = 0;
+      this.shotWallStartMs = null;
       this.cameraRig.setCollapseCam(false);
       this.gameLoop.setTimeScale(1.0);
       this.phase = 'defeat';
       this.input.setAimingEnabled(false);
       this.pushHudState();
+    }
+  }
+
+  private nowWallMs(): number {
+    return typeof performance !== 'undefined' ? performance.now() : 0;
+  }
+
+  /** Monotonic wall clock in ms that freezes across document.hidden and webglcontextlost pauses. */
+  private nowActiveWallMs(): number {
+    const rawNow = this.wallPauseStartMs !== null ? this.wallPauseStartMs : this.nowWallMs();
+    return rawNow - this.pausedWallAccumMs;
+  }
+
+  private beginWallPause(): void {
+    if (this.wallPauseStartMs === null) {
+      this.wallPauseStartMs = this.nowWallMs();
+    }
+  }
+
+  private endWallPause(): void {
+    if (!this.visibilityPaused && !this.contextLostPaused && this.wallPauseStartMs !== null) {
+      this.pausedWallAccumMs += Math.max(0, this.nowWallMs() - this.wallPauseStartMs);
+      this.wallPauseStartMs = null;
     }
   }
 
@@ -1629,6 +1933,9 @@ export class GameController {
 
     this.collapseCamActive = false;
     this.collapseCamRemainingSec = 0;
+    this.shotWallStartMs = null;
+    this.victoryGraceSec = -1;
+    this.victoryGraceStartWallMs = null;
     this.cameraRig.setCollapseCam(false);
     this.gameLoop.setTimeScale(1.0);
     this.input.setAimingEnabled(false);

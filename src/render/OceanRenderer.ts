@@ -132,16 +132,20 @@ varying vec3 vWorldPos;
 varying vec3 vGerstnerNormal;
 varying float vJacobian;
 varying float vRestRadius;
+varying vec2 vRestXZ;
 
 void main() {
   float x0 = position.x;
   float z0 = position.z;
   float restRadius = length(vec2(x0, z0));
   vRestRadius = restRadius;
+  vRestXZ = vec2(x0, z0);
 
-  // Exact 1:1 parity with src/core/waveMath.ts inside r <= 180m;
-  // taper smoothly only near horizon rim (180..235m) to eliminate distant seam shimmer.
+  // Exact 1:1 parity with src/core/waveMath.ts across foreground ROI_OCEAN (viewDist <= 27m);
+  // smoothly damp behind-tower grazing wave bobbing (viewDist 27..42m) where normals are already flattened.
   float farAtten = 1.0 - smoothstep(180.0, 235.0, restRadius);
+  float vViewDist = length(cameraPosition - vec3(x0, uSeaLevel, z0));
+  float waveAtten = farAtten * (1.0 - 0.92 * smoothstep(27.0, 42.0, vViewDist));
 
   vec3 disp = vec3(x0, uSeaLevel, z0);
   vec3 tx = vec3(1.0, 0.0, 0.0);
@@ -154,12 +158,12 @@ void main() {
     float s = sin(phase);
     float c = cos(phase);
 
-    disp.x += pB.y * pA.x * c * farAtten;
-    disp.z += pB.y * pA.y * c * farAtten;
-    disp.y += pA.z * s * farAtten;
+    disp.x += pB.y * pA.x * c * waveAtten;
+    disp.z += pB.y * pA.y * c * waveAtten;
+    disp.y += pA.z * s * waveAtten;
 
-    float sSin = pB.w * s * farAtten;
-    float kACos = pB.z * c * farAtten;
+    float sSin = pB.w * s * waveAtten;
+    float kACos = pB.z * c * waveAtten;
 
     tx.x -= sSin * pA.x * pA.x;
     tx.y += kACos * pA.x;
@@ -221,6 +225,7 @@ varying vec3 vWorldPos;
 varying vec3 vGerstnerNormal;
 varying float vJacobian;
 varying float vRestRadius;
+varying vec2 vRestXZ;
 
 vec3 safeNormalize(vec3 v, vec3 fallback) {
   float len = length(v);
@@ -281,11 +286,13 @@ void main() {
   vec3 L = safeNormalize(uSunDir, vec3(0.58, 0.42, 0.70));
 
   vec2 xz = vWorldPos.xz;
-  float rCenter = length(xz);
 
   // 1. Multi-octave animated procedural micro-ripple normal perturbation
-  float microFade = 1.0 - smoothstep(18.0, 135.0, viewDist);
-  float fineFade = 1.0 - smoothstep(8.0, 58.0, viewDist);
+  // Smoothly filter sub-pixel ripples and far-field wave slopes with distance to prevent
+  // grazing-angle Fresnel aliasing behind the monument while preserving full foreground motion.
+  float microFade = 1.0 - smoothstep(12.0, 28.0, viewDist);
+  float fineFade = 1.0 - smoothstep(8.0, 24.0, viewDist);
+  float farWaveNormFade = 1.0 - smoothstep(18.0, 30.0, viewDist);
 
   vec3 n1 = valueNoiseGrad(xz * 0.58 + vec2(uTime * 0.42, uTime * 0.27));
   vec3 n2 = valueNoiseGrad(xz * 1.32 + vec2(-uTime * 0.36, uTime * 0.49));
@@ -325,33 +332,39 @@ void main() {
     }
   }
 
-  vec3 baseN = safeNormalize(vGerstnerNormal, vec3(0.0, 1.0, 0.0));
+  vec3 rawGerstnerN = safeNormalize(vGerstnerNormal, vec3(0.0, 1.0, 0.0));
+  vec3 baseN = safeNormalize(
+    mix(vec3(0.0, 1.0, 0.0), rawGerstnerN, farWaveNormFade),
+    vec3(0.0, 1.0, 0.0)
+  );
   vec3 N = safeNormalize(
     baseN + vec3(-(microGrad.x + rippleGrad.x), 0.0, -(microGrad.y + rippleGrad.y)),
     vec3(0.0, 1.0, 0.0)
   );
 
   // 3. Analytical coastal shoal bathymetry & Beer-Lambert emerald depth absorption
-  vec3 reefN = valueNoiseGrad(xz * 0.075);
+  // Anchor seabed reef bathymetry to stationary rest coordinates (vRestXZ / vRestRadius)
+  // so the underwater shoal remains fixed on the ocean floor as surface waves roll above it.
+  vec3 reefN = valueNoiseGrad(vRestXZ * 0.075);
   float reefOffset = (reefN.x - 0.5) * 2.4;
-  float shoalT = smoothstep(uFoundationRadius - 1.2, uFoundationRadius + 16.5, rCenter + reefOffset);
-  float waterDepth = mix(0.6, 15.5, shoalT * shoalT) + smoothstep(22.0, 95.0, rCenter) * 24.0;
-  waterDepth = max(0.25, waterDepth + (vWorldPos.y - uSeaLevel));
+  float shoalT = smoothstep(uFoundationRadius - 1.0, uFoundationRadius + 20.0, vRestRadius + reefOffset);
+  float waterDepth = mix(0.85, 16.5, pow(shoalT, 1.35)) + smoothstep(26.0, 105.0, vRestRadius) * 22.0;
+  waterDepth = max(0.35, waterDepth + (vWorldPos.y - uSeaLevel) * farWaveNormFade);
 
-  float towerAo = mix(0.62, 1.0, smoothstep(uFoundationRadius - 1.5, uFoundationRadius + 4.5, rCenter));
+  float towerAo = mix(0.62, 1.0, smoothstep(uFoundationRadius - 1.5, uFoundationRadius + 4.5, vRestRadius));
 
   vec3 absorption = exp(-vec3(0.42, 0.095, 0.13) * waterDepth);
-  vec3 seabedScatter = mix(uShallowColor * 1.18, uDeepColor, smoothstep(0.5, 4.8, waterDepth));
+  vec3 seabedScatter = mix(uShallowColor * 1.12, uDeepColor, smoothstep(0.6, 5.2, waterDepth));
   vec3 refractedBody = mix(uAbyssColor, seabedScatter, absorption) * towerAo;
 
   // 4. Emerald subsurface wave-crest scattering
   float NdotV = max(dot(N, V), 0.0);
   float NdotL = max(dot(N, L), 0.0);
-  float crestHeight = clamp((vWorldPos.y - uSeaLevel + 0.35) / 1.15, 0.0, 1.0);
+  float crestHeight = clamp(((vWorldPos.y - uSeaLevel) * farWaveNormFade + 0.35) / 1.15, 0.0, 1.0);
   vec3 sssDir = safeNormalize(-L + N * 0.45, vec3(0.0, 1.0, 0.0));
   float sssView = pow(max(dot(V, sssDir), 0.0), 3.2);
   float sssUp = pow(NdotL, 1.5) * 0.32;
-  vec3 sssGlow = uSssColor * uSunColor * (sssView * 0.88 + sssUp) * crestHeight * (0.35 + 0.65 * (1.0 - NdotV));
+  vec3 sssGlow = uSssColor * uSunColor * (sssView * 0.88 + sssUp) * crestHeight * (0.35 + 0.65 * (1.0 - NdotV)) * (0.2 + 0.8 * farWaveNormFade);
 
   // 5. Schlick Fresnel (F0 = 0.02, multiply chain) + Dual-Lobe HDR sun specular glints
   float oneMinusNdotV = 1.0 - NdotV;
@@ -365,21 +378,22 @@ void main() {
   vec3 H = safeNormalize(L + V, vec3(0.0, 1.0, 0.0));
   float NdotH = max(dot(N, H), 0.0);
   float specBroad = pow(NdotH, 96.0) * 0.55;
-  float specSparkle = pow(NdotH, 640.0) * 2.85 * mix(1.0, 0.35, smoothstep(40.0, 180.0, viewDist));
+  float specSparkle = pow(NdotH, 640.0) * 2.85 * mix(1.0, 0.06, smoothstep(18.0, 30.0, viewDist));
   vec3 specular = uSunColor * (specBroad + specSparkle) * (0.25 + 0.75 * NdotL) * (0.35 + 0.65 * fresnel);
 
   vec3 waterSurface = mix(refractedBody + sssGlow, skyRefl, fresnel) + specular;
 
   // 6. Foundation shoreline contact foam + Jacobian crest whitecaps + splash ripple foam
   float foamNoise = n1.x * 0.55 + n2.x * 0.32 + n3.x * 0.13;
-  float shoreDist = abs(rCenter - (uFoundationRadius + 0.35));
-  float shoreSurge = sin(rCenter * 2.5 - uTime * 2.0 + foamNoise * 3.0) * 0.5 + 0.5;
-  float shoreRing = (1.0 - smoothstep(0.0, 2.2, shoreDist)) * smoothstep(0.28, 0.74, foamNoise + shoreSurge * 0.35);
-  float innerWash = (1.0 - smoothstep(uFoundationRadius - 0.6, uFoundationRadius + 1.3, rCenter)) * 0.52;
+  float shoreDist = abs(vRestRadius - (uFoundationRadius + 0.35));
+  float shoreSurge = sin(vRestRadius * 2.5 - uTime * 1.6 + foamNoise * 2.2) * 0.5 + 0.5;
+  float shoreRing = (1.0 - smoothstep(0.0, 2.2, shoreDist)) * smoothstep(0.32, 0.78, foamNoise * 0.75 + shoreSurge * 0.25);
+  float innerWash = (1.0 - smoothstep(uFoundationRadius - 0.6, uFoundationRadius + 1.3, vRestRadius)) * 0.36;
 
-  float crestMask = (1.0 - smoothstep(0.44, 0.68, vJacobian)) * smoothstep(0.36, 0.78, foamNoise);
-  float foamDistFade = 1.0 - smoothstep(75.0, 175.0, viewDist);
-  float totalFoam = clamp((shoreRing * 0.85 + innerWash + crestMask * 0.65) * foamDistFade + rippleFoam, 0.0, 1.0);
+  float crestMask = (1.0 - smoothstep(0.44, 0.68, vJacobian)) * smoothstep(0.36, 0.78, foamNoise) * farWaveNormFade;
+  float foamDistFade = 1.0 - smoothstep(18.0, 30.0, viewDist);
+  float shoreBaseFade = 1.0 - smoothstep(28.0, 52.0, viewDist);
+  float totalFoam = clamp((shoreRing * 0.82 + crestMask * 0.65) * foamDistFade + innerWash * shoreBaseFade + rippleFoam, 0.0, 1.0);
 
   vec3 foamLit = uFoamColor * (uHemiColor * 0.50 + uSunColor * (0.55 + 0.45 * NdotL));
   vec3 litOcean = mix(waterSurface, foamLit, totalFoam);

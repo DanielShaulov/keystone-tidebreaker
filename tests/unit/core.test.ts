@@ -565,6 +565,253 @@ describe('core/GameLoop', () => {
     expect(tinyLoop.tick(0).substeps).toBe(0);
     tinyLoop.dispose();
   });
+
+  it('T5-A-02: halts remaining substeps and skips onRender on re-entrant setPaused, stop, or dispose inside onFixedStep', () => {
+    // 1. Re-entrant setPaused(true) on substep 1 of a 3-substep (0.05s) frame
+    let pauseSteps = 0;
+    let pauseRenders = 0;
+    let loopPause!: GameLoop;
+    loopPause = new GameLoop(
+      {
+        onFixedStep: () => {
+          pauseSteps++;
+          loopPause.setPaused(true);
+        },
+        onRender: () => {
+          pauseRenders++;
+        },
+      },
+      { documentTarget: null },
+    );
+    const pauseRes = loopPause.tick(0.05);
+    expect(pauseRes.substeps).toBe(1);
+    expect(pauseRes.frozen).toBe(true);
+    expect(pauseSteps).toBe(1);
+    expect(pauseRenders).toBe(0);
+    loopPause.dispose();
+
+    // 2. Re-entrant stop() when started
+    let stopSteps = 0;
+    let stopRenders = 0;
+    let loopStop!: GameLoop;
+    loopStop = new GameLoop(
+      {
+        onFixedStep: () => {
+          stopSteps++;
+          loopStop.stop();
+        },
+        onRender: () => {
+          stopRenders++;
+        },
+      },
+      { documentTarget: null },
+    );
+    loopStop.start();
+    const stopRes = loopStop.tick(0.05);
+    expect(stopRes.substeps).toBe(1);
+    expect(stopRes.frozen).toBe(true);
+    expect(stopSteps).toBe(1);
+    expect(stopRenders).toBe(0);
+    loopStop.dispose();
+
+    // 3. Re-entrant dispose() inside onFixedStep + subsequent tick/start are no-ops
+    let disposeSteps = 0;
+    let disposeRenders = 0;
+    let loopDispose!: GameLoop;
+    loopDispose = new GameLoop(
+      {
+        onFixedStep: () => {
+          disposeSteps++;
+          loopDispose.dispose();
+        },
+        onRender: () => {
+          disposeRenders++;
+        },
+      },
+      { documentTarget: null },
+    );
+    const dispRes = loopDispose.tick(0.05);
+    expect(dispRes.substeps).toBe(1);
+    expect(dispRes.frozen).toBe(true);
+    expect(disposeSteps).toBe(1);
+    expect(disposeRenders).toBe(0);
+    // Subsequent start() and tick() after dispose() remain inert
+    loopDispose.start();
+    expect(loopDispose.isRunning()).toBe(false);
+    const postDispRes = loopDispose.tick(0.05);
+    expect(postDispRes.substeps).toBe(0);
+    expect(postDispRes.frozen).toBe(true);
+    expect(disposeSteps).toBe(1);
+    expect(disposeRenders).toBe(0);
+  });
+
+  it('T5-A-02: emits onVisibilityChange(true) when start() boots in a hidden tab', () => {
+    const mockDoc: DocumentVisibilityTarget = {
+      hidden: true,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+    const onVis = vi.fn();
+    const loop = new GameLoop(
+      {
+        onFixedStep: () => {},
+        onRender: () => {},
+        onVisibilityChange: onVis,
+      },
+      { documentTarget: mockDoc },
+    );
+
+    loop.start();
+    expect(loop.isPaused()).toBe(true);
+    expect(onVis).toHaveBeenCalledTimes(1);
+    expect(onVis).toHaveBeenCalledWith(true);
+    expect(loop.tick(FIXED_DT).substeps).toBe(0);
+
+    loop.dispose();
+  });
+
+  it('T5-C2A-01: zeroes accumulator (alpha === 0) on re-entrant pause/stop/dispose, halts on re-entrant setTimeScale(0), and re-syncs visibility across stop()->start()', () => {
+    // 1. Re-entrant setPaused(true) on substep 1 of 0.05s (3-substep frame) must return alpha === 0 and not burst stale substeps on resume
+    let pauseSteps = 0;
+    let loopPause!: GameLoop;
+    loopPause = new GameLoop(
+      {
+        onFixedStep: () => {
+          pauseSteps++;
+          if (pauseSteps === 1) {
+            loopPause.setPaused(true);
+          }
+        },
+        onRender: () => {},
+      },
+      { documentTarget: null },
+    );
+    const pauseTick = loopPause.tick(0.05);
+    expect(pauseTick.substeps).toBe(1);
+    expect(pauseTick.alpha).toBe(0);
+    expect(pauseTick.alpha).toBeLessThan(1);
+    expect(pauseTick.frozen).toBe(true);
+
+    const whilePaused = loopPause.tick(0.016);
+    expect(whilePaused.substeps).toBe(0);
+    expect(whilePaused.alpha).toBe(0);
+    expect(whilePaused.frozen).toBe(true);
+
+    loopPause.setPaused(false);
+    const afterResume = loopPause.tick(0.004);
+    expect(afterResume.substeps).toBe(0);
+    expect(afterResume.alpha).toBeLessThan(1);
+    expect(pauseSteps).toBe(1);
+    loopPause.dispose();
+
+    // 2. Re-entrant stop() and dispose() on substep 1 also zero accumulator (alpha === 0)
+    let stopLoop!: GameLoop;
+    stopLoop = new GameLoop(
+      {
+        onFixedStep: () => {
+          stopLoop.stop();
+        },
+        onRender: () => {},
+      },
+      { documentTarget: null },
+    );
+    stopLoop.start();
+    const stopTick = stopLoop.tick(0.05);
+    expect(stopTick.substeps).toBe(1);
+    expect(stopTick.alpha).toBe(0);
+    expect(stopTick.frozen).toBe(true);
+    stopLoop.dispose();
+
+    let disposeLoop!: GameLoop;
+    disposeLoop = new GameLoop(
+      {
+        onFixedStep: () => {
+          disposeLoop.dispose();
+        },
+        onRender: () => {},
+      },
+      { documentTarget: null },
+    );
+    const dispTick = disposeLoop.tick(0.05);
+    expect(dispTick.substeps).toBe(1);
+    expect(dispTick.alpha).toBe(0);
+    expect(dispTick.frozen).toBe(true);
+
+    // 3. Re-entrant setTimeScale(0) on substep 1 halts remaining substeps immediately
+    let scaleSteps = 0;
+    let scaleRenders = 0;
+    let loopScale!: GameLoop;
+    loopScale = new GameLoop(
+      {
+        onFixedStep: () => {
+          scaleSteps++;
+          loopScale.setTimeScale(0);
+        },
+        onRender: () => {
+          scaleRenders++;
+        },
+      },
+      { documentTarget: null },
+    );
+    const scaleTick = loopScale.tick(0.05);
+    expect(scaleSteps).toBe(1);
+    expect(scaleTick.substeps).toBe(1);
+    expect(scaleTick.alpha).toBe(0);
+    expect(scaleTick.frozen).toBe(true);
+    expect(scaleRenders).toBe(1);
+    loopScale.dispose();
+
+    // 4. start() -> hidden(true) -> stop() -> hidden=false -> start() emits onVisibilityChange(false);
+    //    stop() -> start() while still hidden does NOT double-emit onVisibilityChange(true)
+    const listeners = new Map<string, Set<EventListener>>();
+    const mockDoc = {
+      hidden: false,
+      addEventListener(type: string, listener: EventListenerOrEventListenerObject) {
+        const fn = typeof listener === 'function' ? listener : listener.handleEvent.bind(listener);
+        if (!listeners.has(type)) {
+          listeners.set(type, new Set());
+        }
+        listeners.get(type)!.add(fn);
+      },
+      removeEventListener(type: string, listener: EventListenerOrEventListenerObject) {
+        if (typeof listener === 'function') {
+          listeners.get(type)?.delete(listener);
+        }
+      },
+    };
+    const visEvents: boolean[] = [];
+    const visLoop = new GameLoop(
+      {
+        onFixedStep: () => {},
+        onRender: () => {},
+        onVisibilityChange: (hidden) => visEvents.push(hidden),
+      },
+      { documentTarget: mockDoc },
+    );
+
+    visLoop.start();
+    expect(visEvents).toEqual([]);
+
+    mockDoc.hidden = true;
+    for (const fn of listeners.get('visibilitychange') ?? []) {
+      fn(new Event('visibilitychange'));
+    }
+    expect(visEvents).toEqual([true]);
+
+    // Stop and restart while still hidden -> must not double-emit true
+    visLoop.stop();
+    visLoop.start();
+    expect(visEvents).toEqual([true]);
+    expect(visLoop.isPaused()).toBe(true);
+
+    // Stop while hidden, become visible, then start -> must emit false so consumers unfreeze
+    visLoop.stop();
+    mockDoc.hidden = false;
+    visLoop.start();
+    expect(visEvents).toEqual([true, false]);
+    expect(visLoop.isPaused()).toBe(false);
+    visLoop.dispose();
+  });
 });
 
 describe('render/CameraRig', () => {
@@ -745,6 +992,54 @@ describe('render/CameraRig', () => {
     expect(portraitRig.getAspect()).toBeCloseTo(expectedAspect, 10);
     expect(portraitRig.camera.fov).toBeCloseTo(expectedFov, 10);
     expect(portraitRig.getDistanceScale()).toBeCloseTo(expectedScale, 10);
+  });
+
+  it('preserves portrait getLaunchOrigin bit-exact across 402x874, 402x720, and 320x568 while lowering landscape 1280x720 origin safely above sea level', () => {
+    const computeExpectedOrigin = (rig: CameraRig, upOffset: number): THREE.Vector3 => {
+      rig.camera.updateMatrixWorld();
+      const forward = new THREE.Vector3();
+      rig.camera.getWorldDirection(forward);
+      const up = new THREE.Vector3(0, 1, 0).applyQuaternion(rig.camera.quaternion).normalize();
+      return rig.camera.position
+        .clone()
+        .addScaledVector(forward, 3.2)
+        .addScaledVector(up, upOffset);
+    };
+
+    // All portrait viewports (aspect < 1.0) keep the exact -1.35 up offset bit-for-bit
+    const portraitViewports: Array<[number, number]> = [
+      [402, 874],
+      [402, 720],
+      [320, 568],
+    ];
+    for (const [w, h] of portraitViewports) {
+      const rig = new CameraRig(w, h);
+      rig.setFraming(6.2, 23, true);
+      rig.resetOrbit(0.42, 0.28, true);
+      const actual = rig.getLaunchOrigin();
+      const expected = computeExpectedOrigin(rig, -1.35);
+      expect(actual.x).toBe(expected.x);
+      expect(actual.y).toBe(expected.y);
+      expect(actual.z).toBe(expected.z);
+    }
+
+    // Desktop landscape (1280x720, aspect >= 1.0) applies the -3.2 up offset and remains safe even at MIN_PITCH (0.14)
+    const desktopRig = new CameraRig(1280, 720);
+    desktopRig.setFraming(6.2, 23, true);
+    desktopRig.resetOrbit(0.42, 0.28, true);
+    const desktopOrigin = desktopRig.getLaunchOrigin();
+    const expectedDesktop = computeExpectedOrigin(desktopRig, -3.2);
+    expect(desktopOrigin.x).toBeCloseTo(expectedDesktop.x, 10);
+    expect(desktopOrigin.y).toBeCloseTo(expectedDesktop.y, 10);
+    expect(desktopOrigin.z).toBeCloseTo(expectedDesktop.z, 10);
+    expect(desktopOrigin.distanceTo(desktopRig.camera.position)).toBeGreaterThan(2.5);
+    expect(desktopOrigin.y).toBeGreaterThan(4.0);
+
+    // Even at minimum clamped pitch (0.14 rad), launch origin remains safely above sea level (> 4.0m)
+    desktopRig.resetOrbit(0.42, 0.14, true);
+    const lowPitchOrigin = desktopRig.getLaunchOrigin();
+    expect(lowPitchOrigin.distanceTo(desktopRig.camera.position)).toBeGreaterThan(2.5);
+    expect(lowPitchOrigin.y).toBeGreaterThan(4.0);
   });
 });
 
@@ -957,6 +1252,372 @@ describe('input/InputManager', () => {
 
       expect(onOrbitDelta).toHaveBeenCalledTimes(1);
       expect(mockCanvas.capturedPointers.has(12)).toBe(false);
+      input.dispose();
+    } finally {
+      (globalThis as { window?: unknown }).window = prevWindow;
+    }
+  });
+
+  it('T5-B-01: clears orbit drag and held keys on document visibilitychange(hidden=true) and unblocks subsequent touches', () => {
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    const prevDocument = (globalThis as { document?: unknown }).document;
+    const { mockWindow, mockCanvas } = createMockEnvironment();
+    const mockDocument = {
+      ...createMockTarget(),
+      hidden: false,
+    };
+    (globalThis as { window: unknown }).window = mockWindow;
+    (globalThis as { document: unknown }).document = mockDocument;
+
+    try {
+      const onOrbitDelta = vi.fn();
+      const onAimStart = vi.fn();
+      const onAimCancel = vi.fn();
+      const onLaunch = vi.fn();
+
+      const input = new InputManager(mockCanvas as unknown as HTMLCanvasElement, {
+        onOrbitDelta,
+        onAimStart,
+        onAimCancel,
+        onLaunch,
+      });
+
+      // Begin touch orbit drag in upper zone + hold ArrowLeft orbit key
+      mockCanvas.dispatch('pointerdown', {
+        pointerId: 30,
+        pointerType: 'touch',
+        button: 0,
+        clientX: 200,
+        clientY: 240,
+      });
+      mockWindow.dispatch('keydown', { code: 'ArrowLeft', repeat: false, target: null });
+      expect(mockCanvas.capturedPointers.has(30)).toBe(true);
+
+      // Hide tab without firing window blur or pointercancel
+      mockDocument.hidden = true;
+      mockDocument.dispatch('visibilitychange');
+      expect(mockCanvas.capturedPointers.has(30)).toBe(false);
+      expect(onAimCancel).not.toHaveBeenCalled();
+
+      // Return to foreground: heldKeys must NOT keep spinning camera, and new pointerId must launch
+      mockDocument.hidden = false;
+      mockDocument.dispatch('visibilitychange');
+      input.update(0.016);
+      expect(onOrbitDelta).not.toHaveBeenCalled();
+
+      mockCanvas.dispatch('pointerdown', {
+        pointerId: 31,
+        pointerType: 'touch',
+        button: 0,
+        clientX: 200,
+        clientY: 700,
+      });
+      mockCanvas.dispatch('pointermove', {
+        pointerId: 31,
+        pointerType: 'touch',
+        clientX: 200,
+        clientY: 800,
+      });
+      mockCanvas.dispatch('pointerup', {
+        pointerId: 31,
+        pointerType: 'touch',
+        clientX: 200,
+        clientY: 800,
+      });
+      expect(onAimStart).toHaveBeenCalledTimes(1);
+      expect(onLaunch).toHaveBeenCalledTimes(1);
+
+      input.dispose();
+      const remainingCanvas = Array.from(mockCanvas.listeners.values()).reduce((s, set) => s + set.size, 0);
+      const remainingWindow = Array.from(mockWindow.listeners.values()).reduce((s, set) => s + set.size, 0);
+      const remainingDoc = Array.from(mockDocument.listeners.values()).reduce((s, set) => s + set.size, 0);
+      expect(remainingCanvas).toBe(0);
+      expect(remainingWindow).toBe(0);
+      expect(remainingDoc).toBe(0);
+    } finally {
+      (globalThis as { window?: unknown }).window = prevWindow;
+      (globalThis as { document?: unknown }).document = prevDocument;
+    }
+  });
+
+  it('T5-B-01: recovers cleanly from lostpointercapture mid-slingshot and mid-orbit', () => {
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    const { mockWindow, mockCanvas } = createMockEnvironment();
+    (globalThis as { window: unknown }).window = mockWindow;
+
+    try {
+      const onAimStart = vi.fn();
+      const onAimCancel = vi.fn();
+      const onOrbitDelta = vi.fn();
+
+      const input = new InputManager(mockCanvas as unknown as HTMLCanvasElement, {
+        onAimStart,
+        onAimCancel,
+        onOrbitDelta,
+      });
+
+      // 1. lostpointercapture mid-slingshot cancels aim and unblocks next pointerId
+      mockCanvas.dispatch('pointerdown', {
+        pointerId: 40,
+        pointerType: 'touch',
+        button: 0,
+        clientX: 200,
+        clientY: 700,
+      });
+      expect(onAimStart).toHaveBeenCalledTimes(1);
+      mockCanvas.capturedPointers.delete(40);
+      mockCanvas.dispatch('lostpointercapture', { pointerId: 40 });
+      expect(onAimCancel).toHaveBeenCalledTimes(1);
+
+      // 2. lostpointercapture mid-orbit unblocks without firing onAimCancel
+      mockCanvas.dispatch('pointerdown', {
+        pointerId: 41,
+        pointerType: 'touch',
+        button: 0,
+        clientX: 200,
+        clientY: 240,
+      });
+      mockCanvas.capturedPointers.delete(41);
+      mockCanvas.dispatch('lostpointercapture', { pointerId: 41 });
+      expect(onAimCancel).toHaveBeenCalledTimes(1);
+
+      // Subsequent touch drag works cleanly
+      mockCanvas.dispatch('pointerdown', {
+        pointerId: 42,
+        pointerType: 'touch',
+        button: 0,
+        clientX: 200,
+        clientY: 240,
+      });
+      mockCanvas.dispatch('pointermove', {
+        pointerId: 42,
+        pointerType: 'touch',
+        clientX: 270,
+        clientY: 240,
+      });
+      mockCanvas.dispatch('pointerup', {
+        pointerId: 42,
+        pointerType: 'touch',
+        clientX: 270,
+        clientY: 240,
+      });
+      expect(onOrbitDelta).toHaveBeenCalledTimes(1);
+
+      input.dispose();
+    } finally {
+      (globalThis as { window?: unknown }).window = prevWindow;
+    }
+  });
+
+  it('T5-B-02: Escape cancels active slingshot drag so subsequent pointerup does NOT launch', () => {
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    const { mockWindow, mockCanvas } = createMockEnvironment();
+    (globalThis as { window: unknown }).window = mockWindow;
+
+    try {
+      const onAimStart = vi.fn();
+      const onAimCancel = vi.fn();
+      const onLaunch = vi.fn();
+      const onEscapeKey = vi.fn();
+
+      const input = new InputManager(mockCanvas as unknown as HTMLCanvasElement, {
+        onAimStart,
+        onAimCancel,
+        onLaunch,
+        onEscapeKey,
+      });
+
+      mockCanvas.dispatch('pointerdown', {
+        pointerId: 50,
+        pointerType: 'mouse',
+        button: 0,
+        clientX: 200,
+        clientY: 700,
+      });
+      mockCanvas.dispatch('pointermove', {
+        pointerId: 50,
+        pointerType: 'mouse',
+        button: 0,
+        clientX: 200,
+        clientY: 800,
+      });
+      expect(onAimStart).toHaveBeenCalledTimes(1);
+
+      mockWindow.dispatch('keydown', { code: 'Escape', repeat: false, target: null });
+      expect(onAimCancel).toHaveBeenCalledTimes(1);
+      expect(onEscapeKey).not.toHaveBeenCalled();
+      expect(mockCanvas.capturedPointers.has(50)).toBe(false);
+
+      // Releasing pointer after Escape must NOT launch
+      mockCanvas.dispatch('pointerup', {
+        pointerId: 50,
+        pointerType: 'mouse',
+        button: 0,
+        clientX: 200,
+        clientY: 800,
+      });
+      expect(onLaunch).not.toHaveBeenCalled();
+
+      // Escape when NOT dragging still delegates to onEscapeKey
+      mockWindow.dispatch('keydown', { code: 'Escape', repeat: false, target: null });
+      expect(onEscapeKey).toHaveBeenCalledTimes(1);
+
+      input.dispose();
+    } finally {
+      (globalThis as { window?: unknown }).window = prevWindow;
+    }
+  });
+
+  it('T5-C2B-01: invokes onUserGesture on every pointerdown (even with active pointer) while onFirstGesture fires strictly once', () => {
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    const { mockWindow, mockCanvas } = createMockEnvironment();
+    (globalThis as { window: unknown }).window = mockWindow;
+
+    try {
+      const onFirstGesture = vi.fn();
+      const onUserGesture = vi.fn();
+
+      const input = new InputManager(mockCanvas as unknown as HTMLCanvasElement, {
+        onFirstGesture,
+        onUserGesture,
+      });
+
+      mockCanvas.dispatch('pointerdown', {
+        pointerId: 60,
+        pointerType: 'touch',
+        button: 0,
+        clientX: 200,
+        clientY: 700,
+      });
+      // Second concurrent touch while pointer 60 is still active
+      mockCanvas.dispatch('pointerdown', {
+        pointerId: 61,
+        pointerType: 'touch',
+        button: 0,
+        clientX: 220,
+        clientY: 680,
+      });
+      mockCanvas.dispatch('pointerup', {
+        pointerId: 60,
+        pointerType: 'touch',
+        button: 0,
+        clientX: 200,
+        clientY: 700,
+      });
+      // Subsequent touch gesture after release
+      mockCanvas.dispatch('pointerdown', {
+        pointerId: 62,
+        pointerType: 'touch',
+        button: 0,
+        clientX: 200,
+        clientY: 260,
+      });
+
+      expect(onFirstGesture).toHaveBeenCalledTimes(1);
+      expect(onUserGesture).toHaveBeenCalledTimes(3);
+
+      input.dispose();
+    } finally {
+      (globalThis as { window?: unknown }).window = prevWindow;
+    }
+  });
+
+  it('T5-C3B-02: ignores Ctrl/Meta/Alt modified keydown chords so browser shortcuts never hijack ordnance, mute, reset, or stick orbit keys', () => {
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    const { mockWindow, mockCanvas } = createMockEnvironment();
+    (globalThis as { window: unknown }).window = mockWindow;
+
+    try {
+      const onOrbitDelta = vi.fn();
+      const onSelectOrdnanceSlot = vi.fn();
+      const onActionKey = vi.fn();
+      const onResetKey = vi.fn();
+      const onMuteKey = vi.fn();
+      const onEscapeKey = vi.fn();
+      const onAimCancel = vi.fn();
+
+      const input = new InputManager(mockCanvas as unknown as HTMLCanvasElement, {
+        onOrbitDelta,
+        onSelectOrdnanceSlot,
+        onActionKey,
+        onResetKey,
+        onMuteKey,
+        onEscapeKey,
+        onAimCancel,
+      });
+
+      const codes = [
+        'KeyA',
+        'KeyD',
+        'KeyW',
+        'KeyS',
+        'ArrowLeft',
+        'ArrowRight',
+        'ArrowUp',
+        'ArrowDown',
+        'Digit1',
+        'Digit2',
+        'Digit3',
+        'Digit4',
+        'KeyR',
+        'KeyM',
+        'Space',
+        'Escape',
+      ];
+      const modifiers = [
+        { metaKey: true, ctrlKey: false, altKey: false },
+        { metaKey: false, ctrlKey: true, altKey: false },
+        { metaKey: false, ctrlKey: false, altKey: true },
+      ];
+
+      for (const mod of modifiers) {
+        for (const code of codes) {
+          const preventDefault = vi.fn();
+          mockWindow.dispatch('keydown', {
+            code,
+            repeat: false,
+            target: null,
+            preventDefault,
+            ...mod,
+          });
+          expect(preventDefault).not.toHaveBeenCalled();
+        }
+      }
+
+      input.update(0.016);
+      expect(onOrbitDelta).not.toHaveBeenCalled();
+      expect(onSelectOrdnanceSlot).not.toHaveBeenCalled();
+      expect(onActionKey).not.toHaveBeenCalled();
+      expect(onResetKey).not.toHaveBeenCalled();
+      expect(onMuteKey).not.toHaveBeenCalled();
+      expect(onEscapeKey).not.toHaveBeenCalled();
+      expect(onAimCancel).not.toHaveBeenCalled();
+
+      // Unmodified keys (and Shift-modified keys) still work normally
+      mockWindow.dispatch('keydown', { code: 'KeyD', repeat: false, shiftKey: true, target: null });
+      input.update(0.016);
+      expect(onOrbitDelta).toHaveBeenCalledTimes(1);
+      mockWindow.dispatch('keyup', { code: 'KeyD' });
+
+      const spacePreventDefault = vi.fn();
+      mockWindow.dispatch('keydown', { code: 'Digit2', repeat: false, target: null });
+      mockWindow.dispatch('keydown', { code: 'KeyR', repeat: false, target: null });
+      mockWindow.dispatch('keydown', { code: 'KeyM', repeat: false, target: null });
+      mockWindow.dispatch('keydown', {
+        code: 'Space',
+        repeat: false,
+        target: null,
+        preventDefault: spacePreventDefault,
+      });
+      mockWindow.dispatch('keydown', { code: 'Escape', repeat: false, target: null });
+
+      expect(onSelectOrdnanceSlot).toHaveBeenCalledWith(1);
+      expect(onResetKey).toHaveBeenCalledTimes(1);
+      expect(onMuteKey).toHaveBeenCalledTimes(1);
+      expect(onActionKey).toHaveBeenCalledTimes(1);
+      expect(spacePreventDefault).toHaveBeenCalledTimes(1);
+      expect(onEscapeKey).toHaveBeenCalledTimes(1);
+
       input.dispose();
     } finally {
       (globalThis as { window?: unknown }).window = prevWindow;

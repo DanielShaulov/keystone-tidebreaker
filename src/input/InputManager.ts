@@ -22,7 +22,9 @@ export interface SlingshotAimState {
 
 export interface InputCallbacks {
   onFirstGesture?: () => void;
+  onUserGesture?: () => void;
   onOrbitDelta?: (deltaYawRad: number, deltaPitchRad: number) => void;
+  onOrbitEnd?: () => void;
   onAimStart?: (state: SlingshotAimState) => void;
   onAimMove?: (state: SlingshotAimState) => void;
   onLaunch?: (state: SlingshotAimState) => void;
@@ -57,6 +59,7 @@ function isEditableTarget(target: EventTarget | null): boolean {
 export class InputManager {
   private readonly canvas: HTMLCanvasElement;
   private readonly callbacks: InputCallbacks;
+  private readonly visibilityDoc: Document | null;
   private readonly heldKeys = new Set<string>();
 
   private aimingEnabled = true;
@@ -75,11 +78,13 @@ export class InputManager {
   constructor(canvas: HTMLCanvasElement, callbacks: InputCallbacks = {}) {
     this.canvas = canvas;
     this.callbacks = callbacks;
+    this.visibilityDoc = typeof document !== 'undefined' ? document : null;
 
     this.canvas.addEventListener('pointerdown', this.handlePointerDown);
     this.canvas.addEventListener('pointermove', this.handlePointerMove);
     this.canvas.addEventListener('pointerup', this.handlePointerUp);
     this.canvas.addEventListener('pointercancel', this.handlePointerCancel);
+    this.canvas.addEventListener('lostpointercapture', this.handleLostPointerCapture);
     this.canvas.addEventListener('contextmenu', this.preventDefaultHandler);
     this.canvas.addEventListener('touchmove', this.preventDefaultHandler, { passive: false });
 
@@ -92,6 +97,7 @@ export class InputManager {
     window.addEventListener('keydown', this.handleKeyDown);
     window.addEventListener('keyup', this.handleKeyUp);
     window.addEventListener('blur', this.handleWindowBlur);
+    this.visibilityDoc?.addEventListener('visibilitychange', this.handleVisibilityChange);
   }
 
   public setAimingEnabled(enabled: boolean): void {
@@ -166,6 +172,7 @@ export class InputManager {
     this.canvas.removeEventListener('pointermove', this.handlePointerMove);
     this.canvas.removeEventListener('pointerup', this.handlePointerUp);
     this.canvas.removeEventListener('pointercancel', this.handlePointerCancel);
+    this.canvas.removeEventListener('lostpointercapture', this.handleLostPointerCapture);
     this.canvas.removeEventListener('contextmenu', this.preventDefaultHandler);
     this.canvas.removeEventListener('touchmove', this.preventDefaultHandler);
 
@@ -177,6 +184,7 @@ export class InputManager {
     window.removeEventListener('keydown', this.handleKeyDown);
     window.removeEventListener('keyup', this.handleKeyUp);
     window.removeEventListener('blur', this.handleWindowBlur);
+    this.visibilityDoc?.removeEventListener('visibilitychange', this.handleVisibilityChange);
   }
 
   private buildAimState(rect: DOMRect): SlingshotAimState {
@@ -220,6 +228,7 @@ export class InputManager {
       this.firstGestureFired = true;
       this.callbacks.onFirstGesture?.();
     }
+    this.callbacks.onUserGesture?.();
 
     if (this.activePointerId !== null) {
       return;
@@ -323,8 +332,12 @@ export class InputManager {
           this.callbacks.onTap?.(event.clientX, event.clientY);
         }
       }
-    } else if (mode === 'orbit' && totalDrag < 10) {
-      this.callbacks.onTap?.(event.clientX, event.clientY);
+    } else if (mode === 'orbit') {
+      if (totalDrag < 10) {
+        this.callbacks.onTap?.(event.clientX, event.clientY);
+      } else {
+        this.callbacks.onOrbitEnd?.();
+      }
     }
   };
 
@@ -339,7 +352,21 @@ export class InputManager {
     }
   };
 
+  private readonly handleLostPointerCapture = (event: PointerEvent): void => {
+    if (this.activePointerId !== event.pointerId) {
+      return;
+    }
+    const wasSlingshot = this.dragMode === 'slingshot';
+    this.activePointerId = null;
+    this.dragMode = 'none';
+    if (wasSlingshot) {
+      this.callbacks.onAimCancel?.();
+    }
+  };
+
   private releasePointer(pointerId: number): void {
+    this.activePointerId = null;
+    this.dragMode = 'none';
     try {
       if (this.canvas.hasPointerCapture(pointerId)) {
         this.canvas.releasePointerCapture(pointerId);
@@ -347,12 +374,13 @@ export class InputManager {
     } catch {
       // Ignore synthetic capture release errors
     }
-    this.activePointerId = null;
-    this.dragMode = 'none';
   }
 
   private readonly handleKeyDown = (event: KeyboardEvent): void => {
     if (isEditableTarget(event.target)) {
+      return;
+    }
+    if (event.ctrlKey || event.metaKey || event.altKey) {
       return;
     }
 
@@ -391,15 +419,27 @@ export class InputManager {
     } else if (code === 'KeyM') {
       this.callbacks.onMuteKey?.();
     } else if (code === 'Escape') {
+      if (this.dragMode === 'slingshot') {
+        if (this.activePointerId !== null) {
+          this.releasePointer(this.activePointerId);
+        } else {
+          this.dragMode = 'none';
+        }
+        this.callbacks.onAimCancel?.();
+        return;
+      }
       this.callbacks.onEscapeKey?.();
     }
   };
 
   private readonly handleKeyUp = (event: KeyboardEvent): void => {
-    this.heldKeys.delete(event.code);
+    const removed = this.heldKeys.delete(event.code);
+    if (removed && this.heldKeys.size === 0) {
+      this.callbacks.onOrbitEnd?.();
+    }
   };
 
-  private readonly handleWindowBlur = (): void => {
+  private resetActiveInteraction(): void {
     this.heldKeys.clear();
     if (this.activePointerId !== null) {
       const wasSlingshot = this.dragMode === 'slingshot';
@@ -407,6 +447,22 @@ export class InputManager {
       if (wasSlingshot) {
         this.callbacks.onAimCancel?.();
       }
+    } else if (this.dragMode !== 'none') {
+      const wasSlingshot = this.dragMode === 'slingshot';
+      this.dragMode = 'none';
+      if (wasSlingshot) {
+        this.callbacks.onAimCancel?.();
+      }
+    }
+  }
+
+  private readonly handleWindowBlur = (): void => {
+    this.resetActiveInteraction();
+  };
+
+  private readonly handleVisibilityChange = (): void => {
+    if (this.visibilityDoc?.hidden) {
+      this.resetActiveInteraction();
     }
   };
 }

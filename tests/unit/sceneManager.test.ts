@@ -28,8 +28,13 @@ interface MockComposerRecord {
 
 const mockState = vi.hoisted(() => ({
   generation: 0,
+  glContextLost: false,
+  restoreOrder: [] as string[],
   renderers: [] as Array<{
+    getPixelRatio: ReturnType<typeof vi.fn>;
     setPixelRatio: ReturnType<typeof vi.fn>;
+    getContext: ReturnType<typeof vi.fn>;
+    resetState: ReturnType<typeof vi.fn>;
     setSize: ReturnType<typeof vi.fn>;
     dispose: ReturnType<typeof vi.fn>;
     info: { autoReset: boolean; reset: ReturnType<typeof vi.fn>; render: { calls: number; triangles: number } };
@@ -53,6 +58,31 @@ vi.mock('three', async (importOriginal) => {
   const actual = await importOriginal<typeof import('three')>();
 
   class MockWebGLRenderer {
+    private pixelRatio = 1;
+    private readonly canvas: {
+      addEventListener?: (type: string, listener: EventListener) => void;
+      removeEventListener?: (type: string, listener: EventListener) => void;
+    } | null;
+    private readonly onThreeContextRestore = () => {
+      mockState.restoreOrder.push('threeOnContextRestore');
+    };
+    private readonly mockGl = {
+      RENDERER: 0x1f01,
+      UNPACK_FLIP_Y_WEBGL: 0x9240,
+      UNPACK_PREMULTIPLY_ALPHA_WEBGL: 0x9241,
+      UNPACK_ALIGNMENT: 0x0cf5,
+      UNPACK_COLORSPACE_CONVERSION_WEBGL: 0x9243,
+      BROWSER_DEFAULT_WEBGL: 0x9244,
+      UNPACK_ROW_LENGTH: 0x0cf2,
+      UNPACK_IMAGE_HEIGHT: 0x806e,
+      UNPACK_SKIP_PIXELS: 0x0cf4,
+      UNPACK_SKIP_ROWS: 0x0cf3,
+      UNPACK_SKIP_IMAGES: 0x806d,
+      isContextLost: vi.fn(() => mockState.glContextLost),
+      pixelStorei: vi.fn(),
+      getParameter: vi.fn(() => 'Apple GPU'),
+      getExtension: vi.fn(() => null),
+    };
     public outputColorSpace = '';
     public toneMapping = 0;
     public toneMappingExposure = 1;
@@ -63,11 +93,27 @@ vi.mock('three', async (importOriginal) => {
       reset: vi.fn(),
       render: { calls: 24, triangles: 3200 },
     };
-    public setPixelRatio = vi.fn();
+    public getPixelRatio = vi.fn(() => this.pixelRatio);
+    public setPixelRatio = vi.fn((pr: number) => {
+      this.pixelRatio = pr;
+    });
+    public getContext = vi.fn(() => this.mockGl);
+    public resetState = vi.fn(() => {
+      mockState.restoreOrder.push('resetState');
+    });
     public setSize = vi.fn();
-    public dispose = vi.fn();
+    public dispose = vi.fn(() => {
+      this.canvas?.removeEventListener?.('webglcontextrestored', this.onThreeContextRestore);
+    });
 
-    constructor() {
+    constructor(opts?: {
+      canvas?: {
+        addEventListener?: (type: string, listener: EventListener) => void;
+        removeEventListener?: (type: string, listener: EventListener) => void;
+      };
+    }) {
+      this.canvas = opts?.canvas ?? null;
+      this.canvas?.addEventListener?.('webglcontextrestored', this.onThreeContextRestore);
       mockState.renderers.push(this);
     }
   }
@@ -202,6 +248,8 @@ function createMockCanvas() {
 describe('render/SceneManager', () => {
   beforeEach(() => {
     mockState.generation = 0;
+    mockState.glContextLost = false;
+    mockState.restoreOrder.length = 0;
     mockState.renderers.length = 0;
     mockState.pmrems.length = 0;
     mockState.composers.length = 0;
@@ -257,13 +305,30 @@ describe('render/SceneManager', () => {
       expect(pmrem.targets[1]!.dispose).toHaveBeenCalledTimes(1);
       expect(pmrem.targets[2]!.dispose).not.toHaveBeenCalled();
 
-      // Invalid/zero resize calls must be ignored cleanly
+      // Invalid/zero and unchanged no-op resize calls must not clear the drawing buffer
       const setSizeCallsBefore = composer.setSize.mock.calls.length;
       sm.resize(0, 0);
       sm.resize(402, 0);
       sm.resize(-10, 500);
       sm.resize(Number.NaN, 874);
+      sm.resize(IPHONE_18_PRO_WIDTH, IPHONE_18_PRO_HEIGHT);
       expect(composer.setSize.mock.calls.length).toBe(setSizeCallsBefore);
+
+      // Distinct dimensions must invoke composer.setSize cleanly
+      sm.resize(402, 720);
+      expect(composer.setSize.mock.calls.length).toBe(setSizeCallsBefore + 1);
+      expect(composer.setSize).toHaveBeenLastCalledWith(402, 720, false);
+
+      // Identical dimensions + identical DPR is a no-op, while a DPR-only delta triggers composer.setSize once
+      sm.resize(402, 720);
+      expect(composer.setSize.mock.calls.length).toBe(setSizeCallsBefore + 1);
+      (globalThis as { window: { devicePixelRatio: number } }).window.devicePixelRatio = 1;
+      sm.resize(402, 720);
+      expect(renderer.setPixelRatio).toHaveBeenLastCalledWith(1);
+      expect(composer.setSize.mock.calls.length).toBe(setSizeCallsBefore + 2);
+      expect(composer.setSize).toHaveBeenLastCalledWith(402, 720, false);
+      sm.resize(402, 720);
+      expect(composer.setSize.mock.calls.length).toBe(setSizeCallsBefore + 2);
 
       sm.dispose();
       // Idempotent second dispose
@@ -360,6 +425,59 @@ describe('render/SceneManager', () => {
 
       // ZERO pre-loss GPU resources may ever be disposed after context restoration
       expect(mockState.disposedAfterRestore).toEqual([]);
+      expect(canvas.listeners.get('webglcontextrestored')?.size ?? 0).toBe(0);
+    } finally {
+      (globalThis as { window?: unknown }).window = prevWindow;
+    }
+  });
+
+  it('resets GL state strictly before Three.js internal webglcontextrestored handler, skips when gl.isContextLost() is true, and removes both listeners on dispose', () => {
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    (globalThis as { window: unknown }).window = { devicePixelRatio: 2 };
+
+    try {
+      const canvas = createMockCanvas();
+      const camera = new THREE.PerspectiveCamera(60, IPHONE_18_PRO_WIDTH / IPHONE_18_PRO_HEIGHT, 0.5, 450);
+      const onContextRestored = vi.fn(() => {
+        mockState.restoreOrder.push('sceneManagerOnContextRestored');
+      });
+
+      const sm = new SceneManager({
+        canvas: canvas as unknown as HTMLCanvasElement,
+        camera,
+        initialWidth: IPHONE_18_PRO_WIDTH,
+        initialHeight: IPHONE_18_PRO_HEIGHT,
+        initialMood: 'golden',
+        onContextRestored,
+      });
+
+      const renderer = mockState.renderers[0]!;
+      expect(canvas.listeners.get('webglcontextrestored')?.size).toBe(3);
+
+      // 1. Live context restore (including synthetic dispatch): resetState MUST run strictly before Three.js
+      mockState.glContextLost = false;
+      mockState.restoreOrder.length = 0;
+      canvas.dispatch('webglcontextrestored', new Event('webglcontextrestored'));
+      expect(renderer.resetState).toHaveBeenCalledTimes(1);
+      expect(mockState.restoreOrder).toEqual([
+        'resetState',
+        'threeOnContextRestore',
+        'sceneManagerOnContextRestored',
+      ]);
+
+      // 2. If gl.isContextLost() is still true when event fires, pre-restore guard must skip resetState
+      mockState.glContextLost = true;
+      mockState.restoreOrder.length = 0;
+      canvas.dispatch('webglcontextrestored', new Event('webglcontextrestored'));
+      expect(renderer.resetState).toHaveBeenCalledTimes(1);
+      expect(mockState.restoreOrder).toEqual([
+        'threeOnContextRestore',
+        'sceneManagerOnContextRestored',
+      ]);
+
+      // 3. dispose() must remove SceneManager's pre- and post-restore listeners (and Three's via renderer.dispose)
+      sm.dispose();
+      expect(canvas.listeners.get('webglcontextrestored')?.size ?? 0).toBe(0);
     } finally {
       (globalThis as { window?: unknown }).window = prevWindow;
     }

@@ -853,6 +853,8 @@ function getOrBuildCachedGeometry(
 
   const existing = geometryCache.get(key);
   if (existing) {
+    geometryCache.delete(key);
+    geometryCache.set(key, existing);
     return existing;
   }
 
@@ -1005,6 +1007,34 @@ export function disposeGeometryCache(): void {
     }
   }
   geometryCache.clear();
+}
+
+/**
+ * Evicts oldest cached BufferGeometry entries (disposing each part geometry)
+ * until geometryCache.size <= maxEntries. Must only be invoked at a safe
+ * zero-live-mesh stage boundary after disposing active BlockBatchRenderer instances.
+ */
+export function pruneGeometryCache(maxEntries = 200): number {
+  if (maxEntries === Number.POSITIVE_INFINITY) {
+    return 0;
+  }
+  const limit = Number.isFinite(maxEntries) ? Math.max(0, Math.floor(maxEntries)) : 200;
+  if (geometryCache.size <= limit) {
+    return 0;
+  }
+
+  let evicted = 0;
+  for (const [key, entry] of geometryCache) {
+    if (geometryCache.size <= limit) {
+      break;
+    }
+    for (let i = 0; i < entry.parts.length; i++) {
+      entry.parts[i]!.geometry.dispose();
+    }
+    geometryCache.delete(key);
+    evicted++;
+  }
+  return evicted;
 }
 
 interface BatchBucket {

@@ -202,7 +202,7 @@ body {
    ========================================================================= */
 .hud-top {
   position: relative;
-  z-index: 12;
+  z-index: 35;
   pointer-events: none;
   display: flex;
   flex-direction: column;

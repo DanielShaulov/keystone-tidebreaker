@@ -422,4 +422,225 @@ describe('F15 — Procedural Web Audio AudioEngine', () => {
     expect(mockCtx.close).toHaveBeenCalledTimes(1);
     expect(engine.unlock()).toBe(false);
   });
+
+  it('T5-B-03: resumes iOS Safari "interrupted" AudioContext on unlock(), catches initAudioGraph errors, guards "closed" state, and never leaks voices on throwing playback nodes', () => {
+    // 1. iOS Safari 'interrupted' state resumes cleanly on unlock()
+    const mockCtx = createMockAudioContext();
+    const eng1 = new AudioEngine({ createContext: () => mockCtx as unknown as AudioContext });
+    expect(eng1.unlock()).toBe(true);
+    mockCtx.resume.mockClear();
+    mockCtx.state = 'interrupted' as AudioContextState;
+    expect(eng1.unlock()).toBe(true);
+    expect(mockCtx.resume).toHaveBeenCalledTimes(1);
+
+    // 2. 'closed' context state is treated as a safe no-op in canPlaySfx()
+    mockCtx.state = 'closed';
+    eng1.playLaunch('slug');
+    expect(eng1.getActiveVoiceCount()).toBe(0);
+    eng1.dispose();
+
+    // 3. Throwing initAudioGraph() during unlock() returns false without throwing and cleans up context
+    const brokenCtx = createMockAudioContext();
+    brokenCtx.createGain.mockImplementation(() => {
+      throw new Error('AudioContext broken');
+    });
+    const eng2 = new AudioEngine({ createContext: () => brokenCtx as unknown as AudioContext });
+    expect(() => {
+      expect(eng2.unlock()).toBe(false);
+    }).not.toThrow();
+    expect(eng2.isUnlocked()).toBe(false);
+    expect(brokenCtx.close).toHaveBeenCalledTimes(1);
+    eng2.dispose();
+
+    // 4. Throwing createOscillator() during playback neither throws nor leaks an active voice slot
+    const fragileCtx = createMockAudioContext();
+    const eng3 = new AudioEngine({ createContext: () => fragileCtx as unknown as AudioContext });
+    expect(eng3.unlock()).toBe(true);
+    fragileCtx.createOscillator.mockImplementation(() => {
+      throw new Error('InvalidStateError: context closed');
+    });
+    expect(() => {
+      eng3.playLaunch('slug');
+      eng3.playLaunch('breach');
+      eng3.playLaunch('resonance');
+      eng3.playLaunch('vortex');
+      eng3.playExplosion({ kind: 'breach', position: { x: 0, y: 2, z: 0 }, radius: 6, strength: 50_000 });
+      eng3.playSplash({ x: 0, z: 0, speed: 8, mass: 600, radius: 1.2 });
+      fragileCtx.currentTime += 0.2;
+      eng3.playImpact({
+        position: { x: 0, y: 2, z: 0 },
+        impulse: 12_000,
+        materialA: 'steel',
+        materialB: 'limestone',
+      });
+      fragileCtx.currentTime += 0.2;
+      eng3.playFracture({ position: { x: 0, y: 2, z: 0 }, material: 'concrete', intensity: 0.9 });
+      eng3.playVictory(3);
+    }).not.toThrow();
+    expect(eng3.getActiveVoiceCount()).toBe(0);
+    eng3.dispose();
+  });
+
+  it('T5-C2B-01 & T5-C2B-02: fast-paths healthy unlock, recovers externally closed AudioContext, cleans up partially-started ambient nodes, and isolates cleanup disconnects', () => {
+    // 1. Healthy running context fast-paths unlock() with zero redundant resume/prime allocations
+    const ctx1 = createMockAudioContext();
+    const ctx2 = createMockAudioContext();
+    let createCalls = 0;
+    const eng1 = new AudioEngine({
+      createContext: () => {
+        createCalls++;
+        return (createCalls === 1 ? ctx1 : ctx2) as unknown as AudioContext;
+      },
+    });
+    expect(eng1.unlock()).toBe(true);
+    expect(ctx1.state).toBe('running');
+    const sourcesAfterFirstUnlock = ctx1._sources.length;
+    ctx1.resume.mockClear();
+    expect(eng1.unlock()).toBe(true);
+    expect(ctx1.resume).not.toHaveBeenCalled();
+    expect(ctx1._sources.length).toBe(sourcesAfterFirstUnlock);
+
+    // 2. Externally closed AudioContext marks isUnlocked() false, makes handleVisibilityChange safe no-op,
+    //    and subsequent unlock() recreates a fresh AudioContext capable of playing SFX
+    ctx1.state = 'closed';
+    expect(eng1.isUnlocked()).toBe(false);
+    ctx1.suspend.mockClear();
+    ctx1.resume.mockClear();
+    eng1.handleVisibilityChange(true);
+    eng1.handleVisibilityChange(false);
+    expect(ctx1.suspend).not.toHaveBeenCalled();
+    expect(ctx1.resume).not.toHaveBeenCalled();
+
+    expect(eng1.unlock()).toBe(true);
+    expect(createCalls).toBe(2);
+    expect(ctx2.state).toBe('running');
+    expect(eng1.isUnlocked()).toBe(true);
+    eng1.playLaunch('slug');
+    expect(eng1.getActiveVoiceCount()).toBe(1);
+    eng1.dispose();
+
+    // 3. Ambient partial failure: lfo.start() throwing after ambientSrc.start(0) immediately stops & disconnects ambientSrc
+    const partialCtx = createMockAudioContext();
+    partialCtx.createOscillator.mockImplementationOnce(() => {
+      const osc: MockSourceNode = {
+        buffer: null,
+        loop: false,
+        type: 'sine',
+        frequency: makeParam(440),
+        onended: null,
+        started: false,
+        stopped: false,
+        connected: false,
+        connect: vi.fn(() => {
+          osc.connected = true;
+        }),
+        disconnect: vi.fn(() => {
+          osc.connected = false;
+        }),
+        start: vi.fn(() => {
+          throw new Error('LFO start failed');
+        }),
+        stop: vi.fn(() => {
+          osc.stopped = true;
+        }),
+      };
+      partialCtx._sources.push(osc);
+      return osc;
+    });
+    const engPartial = new AudioEngine({
+      createContext: () => partialCtx as unknown as AudioContext,
+    });
+    expect(engPartial.unlock()).toBe(true);
+    const loopedSources = partialCtx._sources.filter((s) => s.loop);
+    expect(loopedSources).toHaveLength(1);
+    expect(loopedSources[0]!.started).toBe(true);
+    expect(loopedSources[0]!.stopped).toBe(true);
+    expect(loopedSources[0]!.connected).toBe(false);
+    engPartial.dispose();
+
+    // 4. Throwing ambientSource.disconnect() during dispose() must NOT skip disconnecting sfxBus, compressor, or masterGain
+    const throwDiscCtx = createMockAudioContext();
+    const engDisc = new AudioEngine({
+      createContext: () => throwDiscCtx as unknown as AudioContext,
+    });
+    expect(engDisc.unlock()).toBe(true);
+    const ambientSrc = throwDiscCtx._sources.find((s) => s.loop)!;
+    ambientSrc.disconnect.mockImplementation(() => {
+      throw new Error('ambient disconnect failed');
+    });
+    expect(() => engDisc.dispose()).not.toThrow();
+    // masterGain is _gains[0], sfxBus is _gains[1], compressor is _compressors[0]
+    expect(throwDiscCtx._gains[0]!.disconnect).toHaveBeenCalledTimes(1);
+    expect(throwDiscCtx._gains[1]!.disconnect).toHaveBeenCalledTimes(1);
+    expect(
+      (throwDiscCtx._compressors[0] as { disconnect: ReturnType<typeof vi.fn> }).disconnect,
+    ).toHaveBeenCalledTimes(1);
+  });
+
+  it('T5-C3B-01: resets impact, fracture, and splash cooldowns on externally closed AudioContext recovery so foley plays immediately at ctx2.currentTime === 0.1', () => {
+    const ctx1 = createMockAudioContext();
+    const ctx2 = createMockAudioContext();
+    let createCalls = 0;
+    const engine = new AudioEngine({
+      createContext: () => {
+        createCalls++;
+        return (createCalls === 1 ? ctx1 : ctx2) as unknown as AudioContext;
+      },
+    });
+
+    expect(engine.unlock()).toBe(true);
+    ctx1.currentTime = 45.0;
+
+    engine.playImpact({
+      position: { x: 0, y: 2, z: 0 },
+      impulse: 8000,
+      materialA: 'limestone',
+      materialB: 'concrete',
+    });
+    engine.playFracture({
+      position: { x: 0, y: 3, z: 0 },
+      material: 'glass',
+      intensity: 0.9,
+    });
+    engine.playSplash({
+      x: 1,
+      z: -1,
+      speed: 8.5,
+      mass: 500,
+      radius: 1.2,
+    });
+    expect(engine.getActiveVoiceCount()).toBe(3);
+
+    // Externally close ctx1 (e.g., iOS Safari audio route / call reset) and recover onto ctx2
+    ctx1.state = 'closed';
+    expect(engine.unlock()).toBe(true);
+    expect(createCalls).toBe(2);
+    expect(engine.getActiveVoiceCount()).toBe(0);
+
+    ctx2.currentTime = 0.1;
+    const sourcesBeforeFoley = ctx2._sources.length;
+
+    engine.playImpact({
+      position: { x: 0, y: 2, z: 0 },
+      impulse: 8000,
+      materialA: 'steel',
+      materialB: 'limestone',
+    });
+    engine.playFracture({
+      position: { x: 0, y: 3, z: 0 },
+      material: 'concrete',
+      intensity: 0.9,
+    });
+    engine.playSplash({
+      x: 1,
+      z: -1,
+      speed: 8.5,
+      mass: 500,
+      radius: 1.2,
+    });
+
+    expect(engine.getActiveVoiceCount()).toBe(3);
+    expect(ctx2._sources.length).toBeGreaterThan(sourcesBeforeFoley);
+    engine.dispose();
+  });
 });

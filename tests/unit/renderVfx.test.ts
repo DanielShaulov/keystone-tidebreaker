@@ -331,4 +331,95 @@ describe('VfxSystem (F13)', () => {
       vfx.dispose();
     }
   });
+
+  it('tapers trajectory preview beads small near the camera, skips near-lens samples on full arcs, and keeps HDR colors saturated below white-clip', () => {
+    const scene = new THREE.Scene();
+    const vfx = new VfxSystem(scene);
+    try {
+      const arc = Array.from({ length: 40 }, (_, i) => {
+        const u = i / 39;
+        return {
+          x: 0,
+          y: 2.0 + 4.5 * Math.sin(u * Math.PI) + u * 2.5,
+          z: 25.0 * (1 - u),
+        };
+      });
+
+      vfx.updateTrajectoryPreview(arc, arc[39]!, true);
+      vfx.update(1 / 60, 0.5);
+
+      let arcMesh: THREE.InstancedMesh | null = null;
+      let reticleMesh: THREE.Mesh | null = null;
+      vfx.group.traverse((child) => {
+        if (child instanceof THREE.InstancedMesh && child.name === 'vfx_arc_bead') {
+          arcMesh = child;
+        } else if (child instanceof THREE.Mesh && !(child instanceof THREE.InstancedMesh) && child.name === 'vfx_reticle') {
+          reticleMesh = child;
+        }
+      });
+
+      expect(arcMesh).not.toBeNull();
+      expect(reticleMesh).not.toBeNull();
+
+      const beadMesh = arcMesh!;
+      const hitReticle = reticleMesh!;
+
+      // 1. Near-lens skip & discrete count
+      expect(beadMesh.visible).toBe(true);
+      expect(beadMesh.count).toBe(22);
+      expect(beadMesh.count).toBeLessThanOrEqual(24);
+      expect(beadMesh.count).toBeGreaterThan(10);
+
+      const mat0 = new THREE.Matrix4();
+      const pos0 = new THREE.Vector3();
+      const quat0 = new THREE.Quaternion();
+      const nearScale = new THREE.Vector3();
+      beadMesh.getMatrixAt(0, mat0);
+      mat0.decompose(pos0, quat0, nearScale);
+      expect(pos0.z).toBeCloseTo(arc[2]!.z, 4);
+
+      const matLast = new THREE.Matrix4();
+      const posLast = new THREE.Vector3();
+      const quatLast = new THREE.Quaternion();
+      const farScale = new THREE.Vector3();
+      beadMesh.getMatrixAt(beadMesh.count - 1, matLast);
+      matLast.decompose(posLast, quatLast, farScale);
+      expect(posLast.z).toBeCloseTo(arc[39]!.z, 4);
+
+      // 2. Perspective-compensated taper (small near lens, larger at tower)
+      expect(nearScale.x).toBeGreaterThanOrEqual(0.12);
+      expect(nearScale.x).toBeLessThanOrEqual(0.22);
+      expect(farScale.x).toBeGreaterThanOrEqual(0.85);
+      expect(farScale.x).toBeLessThanOrEqual(1.15);
+      expect(farScale.x).toBeGreaterThan(nearScale.x * 4.0);
+
+      // 3. Saturated HDR gradient (no multi-channel white clip)
+      const col = new THREE.Color();
+      for (let i = 0; i < beadMesh.count; i++) {
+        beadMesh.getColorAt(i, col);
+        expect(Math.min(col.r, col.g, col.b)).toBeLessThan(0.9);
+      }
+
+      const nearCol = new THREE.Color();
+      beadMesh.getColorAt(0, nearCol);
+      expect(nearCol.g).toBeGreaterThan(1.2);
+      expect(nearCol.b).toBeGreaterThan(1.2);
+      expect(nearCol.r).toBeLessThan(0.35);
+
+      const farCol = new THREE.Color();
+      beadMesh.getColorAt(beadMesh.count - 1, farCol);
+      expect(farCol.r).toBeGreaterThan(1.5);
+      expect(farCol.g).toBeGreaterThan(0.75);
+      expect(farCol.b).toBeLessThan(0.35);
+
+      // 4. Reticle visibility & molten amber HDR color
+      expect(hitReticle.visible).toBe(true);
+      const reticleMat = hitReticle.material as THREE.MeshBasicMaterial;
+      expect(reticleMat.color.r).toBeGreaterThan(1.8);
+      expect(reticleMat.color.g).toBeGreaterThan(0.85);
+      expect(reticleMat.color.b).toBeLessThan(0.35);
+    } finally {
+      vfx.dispose();
+    }
+  });
 });

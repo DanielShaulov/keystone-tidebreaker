@@ -290,14 +290,24 @@ export class SceneManager {
     this.onContextLost = options.onContextLost;
     this.onContextRestored = options.onContextRestored;
 
-    this.renderer = new THREE.WebGLRenderer({
-      canvas: this.canvas,
-      antialias: false,
-      powerPreference: 'high-performance',
-      stencil: false,
-      depth: true,
-      alpha: false,
-    });
+    this.canvas.addEventListener('webglcontextrestored', this.handleBeforeContextRestored, false);
+    try {
+      this.renderer = new THREE.WebGLRenderer({
+        canvas: this.canvas,
+        antialias: false,
+        powerPreference: 'high-performance',
+        stencil: false,
+        depth: true,
+        alpha: false,
+      });
+    } catch (err) {
+      this.canvas.removeEventListener(
+        'webglcontextrestored',
+        this.handleBeforeContextRestored,
+        false,
+      );
+      throw err;
+    }
     this.softwareProfileActive = this.detectSoftwareRenderer();
 
     this.renderer.setPixelRatio(this.getEffectivePixelRatio());
@@ -426,19 +436,33 @@ export class SceneManager {
     ) {
       return;
     }
-    this.width = Math.max(1, Math.round(width));
-    this.height = Math.max(1, Math.round(height));
+    const nextWidth = Math.max(1, Math.round(width));
+    const nextHeight = Math.max(1, Math.round(height));
+    const prevWidth = this.width;
+    const prevHeight = this.height;
+    this.width = nextWidth;
+    this.height = nextHeight;
 
     if (this.contextLost || !this.composer) {
       return;
     }
 
+    const nextPixelRatio = this.getEffectivePixelRatio();
+    const prevPixelRatio = this.getPixelRatio();
+    if (
+      nextWidth === prevWidth &&
+      nextHeight === prevHeight &&
+      Math.abs(nextPixelRatio - prevPixelRatio) < 1e-4
+    ) {
+      return;
+    }
+
     // Always setPixelRatio BEFORE composer.setSize(w, h, false)
-    this.renderer.setPixelRatio(this.getEffectivePixelRatio());
+    this.renderer.setPixelRatio(nextPixelRatio);
     this.composer.setSize(this.width, this.height, false);
   }
 
-  public isGpuBusy(): boolean {
+  public isGpuBusy(urgent = false): boolean {
     if (!this.softwareProfileActive || this.contextLost || this.disposed) {
       return false;
     }
@@ -457,8 +481,11 @@ export class SceneManager {
           this.pendingSync = null;
           if (status === gl.SIGNALED && now > 0) {
             // Give Chromium's Viz compositor a breathing window right after GPU completion
-            // so screenshots and UI input never queue behind an immediately-submitted next frame.
+            // on idle renders; urgent interactive updates render immediately once the fence signals.
             this.lastRenderEndWallMs = now;
+            if (urgent) {
+              return false;
+            }
             return true;
           }
         } else {
@@ -471,7 +498,16 @@ export class SceneManager {
     // 2. Compositor & physics breathing gap on software rasterizers:
     // Allows synchronous software WebKit (where rAF blocks on WebGL) to run 60Hz physics ticks
     // between software-WebGL renders and keeps Chromium Viz responsive for screenshots.
-    if (this.lastRenderEndWallMs > 0 && now > 0 && now - this.lastRenderEndWallMs < 250) {
+    // Urgent interactive updates (orbit damping, aim drag, stage reset) render immediately
+    // once no GPU fence is pending; idle frames observe the full 250ms breathing gap.
+    if (urgent) {
+      return false;
+    }
+    if (
+      this.lastRenderEndWallMs > 0 &&
+      now > 0 &&
+      now - this.lastRenderEndWallMs < 250
+    ) {
       return true;
     }
 
@@ -574,6 +610,7 @@ export class SceneManager {
     this.disposed = true;
 
     this.canvas.removeEventListener('webglcontextlost', this.handleContextLost, false);
+    this.canvas.removeEventListener('webglcontextrestored', this.handleBeforeContextRestored, false);
     this.canvas.removeEventListener('webglcontextrestored', this.handleContextRestored, false);
 
     if (!this.contextLost && this.pendingSync) {
@@ -897,6 +934,39 @@ export class SceneManager {
     this.detachSceneGpuResources(this.scene);
     this.detachSceneGpuResources(this.envScene);
     this.onContextLost?.();
+  };
+
+  private readonly handleBeforeContextRestored = (): void => {
+    if (this.disposed || !this.renderer) {
+      return;
+    }
+    const gl =
+      typeof this.renderer.getContext === 'function' ? this.renderer.getContext() : null;
+    if (!gl || (typeof gl.isContextLost === 'function' && gl.isContextLost())) {
+      return;
+    }
+    // Runs strictly before Three.js's internal onContextRestore -> initGLContext() -> new WebGLState(),
+    // which uploads 1x1 TEXTURE_2D_ARRAY and TEXTURE_3D empty textures via texImage3D assuming default
+    // GL pixel-store & pipeline state. Safe & idempotent on real WEBGL_lose_context restore (writes only
+    // WebGL2 spec defaults / null bindings, zero pre-loss GL handles) and eliminates synthetic-restore
+    // INVALID_OPERATION errors plus stale BLEND/FBO/VAO desync.
+    if (typeof this.renderer.resetState === 'function') {
+      this.renderer.resetState();
+    } else if (typeof gl.pixelStorei === 'function') {
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+      if ('UNPACK_COLORSPACE_CONVERSION_WEBGL' in gl && 'BROWSER_DEFAULT_WEBGL' in gl) {
+        gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.BROWSER_DEFAULT_WEBGL);
+      }
+      if ('UNPACK_ROW_LENGTH' in gl) {
+        gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
+        gl.pixelStorei(gl.UNPACK_IMAGE_HEIGHT, 0);
+        gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, 0);
+        gl.pixelStorei(gl.UNPACK_SKIP_ROWS, 0);
+        gl.pixelStorei(gl.UNPACK_SKIP_IMAGES, 0);
+      }
+    }
   };
 
   private readonly handleContextRestored = (): void => {

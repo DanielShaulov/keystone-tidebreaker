@@ -222,6 +222,26 @@ describe('OceanRenderer (F12)', () => {
       ocean.addRipple(2e6, 0, 1.5, 15.0);
       const ripples = mat.uniforms.uRipples!.value as THREE.Vector4[];
       expect(ripples.every((r) => r.w === 0)).toBe(true);
+
+      // Stationary seabed bathymetry & far-field normal anti-aliasing prevent horizon/reef strobing
+      expect(mat.vertexShader).toContain('varying vec2 vRestXZ;');
+      expect(mat.fragmentShader).toContain('valueNoiseGrad(vRestXZ * 0.075)');
+      expect(mat.fragmentShader).toContain('farWaveNormFade');
+    } finally {
+      ocean.dispose();
+    }
+  });
+
+  it('attenuates distant behind-tower Gerstner wave bobbing via view-distance waveAtten while preserving full foreground motion', () => {
+    const scene = new THREE.Scene();
+    const ocean = new OceanRenderer(scene, 'golden');
+    try {
+      const mat = ocean.mesh.material as THREE.ShaderMaterial;
+      expect(mat.vertexShader).toContain('float vViewDist = length(cameraPosition - vec3(x0, uSeaLevel, z0));');
+      expect(mat.vertexShader).toContain('float waveAtten = farAtten *');
+      expect(mat.vertexShader).toContain('disp.y += pA.z * s * waveAtten;');
+      // Radial splash ripples remain unattenuated by behind-tower damping so tower splashes stay crisp
+      expect(mat.vertexShader).toContain('disp.y += rippleHeight * farAtten;');
     } finally {
       ocean.dispose();
     }

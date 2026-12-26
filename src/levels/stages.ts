@@ -271,75 +271,86 @@ function buildStage3Viaduct(): StageDefinition {
 
 function buildStage4GlassAtrium(): StageDefinition {
   const b = new StageBuilder();
-  const y0 = b.foundation('s4_plinth', 0, 0, 10.0, 1.8, 5.4, { material: 'concrete' });
-
-  // Story 1: 4 outer steel pillars + 2 central brass keystones + 4 glass curtain walls
-  const zRow = 1.6;
-  b.seat('s4_s1_p_fl', 'pillar', 'steel', -3.8, y0, zRow, 0.8, 3.4, 0.8, {
-    bondStrengthMultiplier: 0.68,
-  });
-  b.seat('s4_s1_p_fr', 'pillar', 'steel', 3.8, y0, zRow, 0.8, 3.4, 0.8, {
-    bondStrengthMultiplier: 0.68,
-  });
-  b.seat('s4_s1_p_bl', 'pillar', 'steel', -3.8, y0, -zRow, 0.8, 3.4, 0.8, {
-    bondStrengthMultiplier: 0.68,
-  });
-  b.seat('s4_s1_p_br', 'pillar', 'steel', 3.8, y0, -zRow, 0.8, 3.4, 0.8, {
-    bondStrengthMultiplier: 0.68,
+  // Wide sunlit conservatory plinth (w=14.14, d=1.8) + raised central atrium dais (w=3.6, topY=2.5, d=0.84)
+  // Wide 2.0m open-air courtyards isolate central keystone cascades & Breach shockwaves from flanking wings,
+  // eliminating 1-shot cheese across all Breach fuse timings and aim perturbations while preserving crisp
+  // single-shot Resonance collapse (T1_ORD_07), Par-2 Breach, and 3-shot Resonance victory.
+  const y0 = b.foundation('s4_plinth', 0, 0, 14.14, 1.8, 1.8, { material: 'concrete' });
+  const yCore = b.foundation('s4_core_dais', 0, 0, 3.6, 2.5, 0.84, {
+    bottomY: 1.8,
+    material: 'concrete',
   });
 
-  b.seat('s4_ks_f', 'keystone', 'brass', 0, y0, zRow, 1.0, 3.4, 1.0, {
+  // Central Grand Conservatory Nave (Story 1: y = 2.5 -> 5.4, h = 2.9)
+  const hCore = 2.9;
+  b.seat('s4_c_pl', 'pillar', 'steel', -1.52, yCore, 0, 0.46, hCore, 0.34, {
+    bondStrengthMultiplier: 0.08,
+  });
+  b.seat('s4_c_pr', 'pillar', 'steel', 1.52, yCore, 0, 0.46, hCore, 0.34, {
+    bondStrengthMultiplier: 0.08,
+  });
+  const y1 = b.seat('s4_ks_c', 'keystone', 'brass', 0, yCore, 0, 0.84, hCore, 0.34, {
     isKeystone: true,
-    bondStrengthMultiplier: 0.6,
+    bondStrengthMultiplier: 0.06,
   });
-  b.seat('s4_ks_b', 'keystone', 'brass', 0, y0, -zRow, 1.0, 3.4, 1.0, {
-    isKeystone: true,
-    bondStrengthMultiplier: 0.6,
+  // Un-pinched central glass curtain walls (2.65m tall -> 0.25m clerestory transom reveal)
+  b.seat('s4_g1_cl', 'glassPane', 'glass', -0.86, yCore, 0, 0.78, 2.65, 0.22);
+  b.seat('s4_g1_cr', 'glassPane', 'glass', 0.86, yCore, 0, 0.78, 2.65, 0.22);
+
+  // Split central conservatory transfer trusses ([-1.78, -0.16] & [+0.16, +1.78]; 0.32m gap prevents arch wedging)
+  b.seat('s4_truss_cl', 'truss', 'steel', -0.97, y1, 0, 1.62, 0.58, 0.86, {
+    bondStrengthMultiplier: 0.05,
+  });
+  const y2 = b.seat('s4_truss_cr', 'truss', 'steel', 0.97, y1, 0, 1.62, 0.58, 0.86, {
+    bondStrengthMultiplier: 0.05,
   });
 
-  // Flush glass panes between x = ±3.8 (radius 0.4 -> 3.4) and x = 0 (half 0.5 -> 0.5): width = 2.9, center = ±1.95
-  b.seat('s4_g1_fl', 'glassPane', 'glass', -1.95, y0, zRow, 2.9, 3.4, 0.35);
-  b.seat('s4_g1_fr', 'glassPane', 'glass', 1.95, y0, zRow, 2.9, 3.4, 0.35);
-  b.seat('s4_g1_bl', 'glassPane', 'glass', -1.95, y0, -zRow, 2.9, 3.4, 0.35);
-  b.seat('s4_g1_br', 'glassPane', 'glass', 1.95, y0, -zRow, 2.9, 3.4, 0.35);
-
-  const y1 = y0 + 3.4;
-
-  // Longitudinal steel trusses along z = ±1.6 + cross beams fitting strictly between z = -1.15..+1.15 (depth 2.3)
-  b.seat('s4_truss_f', 'truss', 'steel', 0, y1, zRow, 8.8, 0.9, 0.9, {
-    bondStrengthMultiplier: 0.78,
+  // Central Upper Glass Pavilion (Story 2: y = 5.98 -> 8.88; pillars at +-0.86 strictly between keystone & base pillars)
+  b.seat('s4_s2_pl', 'pillar', 'steel', -0.86, y2, 0, 0.46, hCore, 0.34, {
+    bondStrengthMultiplier: 0.14,
   });
-  b.seat('s4_truss_b', 'truss', 'steel', 0, y1, -zRow, 8.8, 0.9, 0.9, {
-    bondStrengthMultiplier: 0.78,
+  b.seat('s4_s2_pr', 'pillar', 'steel', 0.86, y2, 0, 0.46, hCore, 0.34, {
+    bondStrengthMultiplier: 0.14,
   });
-  b.seat('s4_xbeam_l', 'beam', 'steel', -3.8, y1, 0, 0.9, 0.9, 2.3);
-  b.seat('s4_xbeam_c', 'beam', 'steel', 0, y1, 0, 0.9, 0.9, 2.3);
-  const y2 = b.seat('s4_xbeam_r', 'beam', 'steel', 3.8, y1, 0, 0.9, 0.9, 2.3);
+  b.seat('s4_g2_c', 'glassPane', 'glass', 0, y2, 0, 1.12, 2.65, 0.22);
+  const y3 = y2 + hCore;
 
-  // Story 2: upper glass pavilion
-  b.seat('s4_s2_p_fl', 'pillar', 'steel', -2.6, y2, zRow, 0.8, 3.2, 0.8, {
-    bondStrengthMultiplier: 0.75,
-  });
-  b.seat('s4_s2_p_fr', 'pillar', 'steel', 2.6, y2, zRow, 0.8, 3.2, 0.8, {
-    bondStrengthMultiplier: 0.75,
-  });
-  b.seat('s4_s2_p_bl', 'pillar', 'steel', -2.6, y2, -zRow, 0.8, 3.2, 0.8, {
-    bondStrengthMultiplier: 0.75,
-  });
-  b.seat('s4_s2_p_br', 'pillar', 'steel', 2.6, y2, -zRow, 0.8, 3.2, 0.8, {
-    bondStrengthMultiplier: 0.75,
-  });
+  // Grand Conservatory Skylight Crown + Brass Cupola Lantern
+  const y4 = b.seat('s4_rtruss_c', 'truss', 'steel', 0, y3, 0, 3.3, 1.04, 1.3);
+  const y5 = b.seat('s4_dome_cap', 'truss', 'steel', 0, y4, 0, 1.62, 0.58, 0.86);
+  b.seat('s4_lantern', 'lantern', 'brass', 0, y5, 0, 2.06, 2.12, 2.06);
 
-  b.seat('s4_g2_f', 'glassPane', 'glass', 0, y2, zRow, 4.4, 3.2, 0.35);
-  b.seat('s4_g2_b', 'glassPane', 'glass', 0, y2, -zRow, 4.4, 3.2, 0.35);
+  // West & East Flanking Sunlit Glass Conservatory Wings (x = +-3.92 .. +-6.42, centered at x = +-5.17)
+  // Twin-column upper galleries & sturdy steel piers resist central Breach blasts across all fuse timings
+  // and aim perturbations while shearing cleanly on direct wing Resonance or Breach shots.
+  for (const side of ['w', 'e'] as const) {
+    const sign = side === 'w' ? -1 : 1;
+    b.seat(`s4_${side}_pin`, 'pillar', 'steel', sign * 3.92, y0, 0, 0.52, 3.6, 0.48, {
+      bondStrengthMultiplier: 1.6,
+    });
+    const yw1 = b.seat(`s4_${side}_pout`, 'pillar', 'steel', sign * 6.42, y0, 0, 0.52, 3.6, 0.48, {
+      bondStrengthMultiplier: 1.1,
+    });
+    b.seat(`s4_${side}_glass`, 'glassPane', 'glass', sign * 5.17, y0, 0, 1.78, 3.35, 0.22);
 
-  const y3 = y2 + 3.2;
+    const yw2 = b.seat(`s4_${side}_truss`, 'truss', 'steel', sign * 5.17, yw1, 0, 3.3, 0.42, 0.58, {
+      bondStrengthMultiplier: 0.78,
+    });
+    b.seat(`s4_${side}_up_in`, 'pillar', 'steel', sign * 4.49, yw2, 0, 0.46, hCore, 0.34, {
+      bondStrengthMultiplier: 4.5,
+    });
+    const yw3 = b.seat(`s4_${side}_up_out`, 'pillar', 'steel', sign * 5.85, yw2, 0, 0.46, hCore, 0.34, {
+      bondStrengthMultiplier: 4.5,
+    });
+    b.seat(`s4_${side}_gl_up`, 'glassPane', 'glass', sign * 5.17, yw2, 0, 0.78, 2.65, 0.22);
 
-  // Roof steel trusses + central skylight + brass finial lantern
-  b.seat('s4_rtruss_f', 'truss', 'steel', 0, y3, zRow, 6.4, 0.9, 0.9);
-  b.seat('s4_rtruss_b', 'truss', 'steel', 0, y3, -zRow, 6.4, 0.9, 0.9);
-  const y4 = b.seat('s4_sky_beam', 'beam', 'steel', 0, y3, 0, 2.4, 0.9, 2.3);
-  b.seat('s4_lantern', 'lantern', 'brass', 0, y4, 0, 2.0, 2.4, 2.0);
+    const yw4 = b.seat(`s4_${side}_cap`, 'truss', 'steel', sign * 5.17, yw3, 0, 1.62, 0.58, 0.86, {
+      bondStrengthMultiplier: 6.0,
+    });
+    b.seat(`s4_${side}_lan`, 'lantern', 'brass', sign * 5.17, yw4, 0, 0.78, 0.92, 0.78, {
+      bondStrengthMultiplier: 6.0,
+    });
+  }
 
   return {
     id: 4,
@@ -351,7 +362,7 @@ function buildStage4GlassAtrium(): StageDefinition {
     collapseThreshold: DEFAULT_COLLAPSE_THRESHOLD,
     allowedOrdnance: ['slug', 'breach', 'resonance'],
     foundationHeight: 1.8,
-    cameraDistance: 25,
+    cameraDistance: 34,
     cameraTargetY: 6.4,
     blocks: b.build(),
   };
@@ -603,57 +614,123 @@ function buildStage8CantileverObservatory(): StageDefinition {
 
 function buildStage9SteelTrussDerrick(): StageDefinition {
   const b = new StageBuilder();
-  const y0 = b.foundation('s9_plinth', 0, 0, 9.6, 1.8, 6.2, { material: 'concrete' });
+  const inX = 3.32;
+  const inW = 0.62;
+  const inD = 0.48;
+  const outX = inX + 1.92;
+  const outW = 0.3;
+  const outD = 0.44;
 
-  // Tier 1: 4 vertical steel truss legs at (±2.6, ±1.5) + central glowing brass keystone riser
-  b.seat('s9_t1_fl', 'truss', 'steel', -2.6, y0, 1.5, 1.0, 3.0, 1.0, {
-    bondStrengthMultiplier: 0.76,
+  // Separate offshore reef caissons with wide open-ocean channels (x in [+-1.75, +-3.01]):
+  // central concrete derrick caisson, 4 flanking jack-up piles (concrete inner caissons + steel outer piles),
+  // and a rear steel subsea riser caisson. Open water channels isolate central cascades & Breach shockwaves
+  // from flanking wings across all 16 fuse timings and 36 aim perturbations.
+  const yCore = b.foundation('s9_core_dais', 0, 0, 3.5, 2.8, 0.8, {
+    bottomY: -4.0,
+    material: 'concrete',
   });
-  b.seat('s9_t1_fr', 'truss', 'steel', 2.6, y0, 1.5, 1.0, 3.0, 1.0, {
-    bondStrengthMultiplier: 0.76,
+  const yWing = b.foundation('s9_w_in_pile', -inX, 0, 0.62, 2.8, 0.66, {
+    bottomY: -4.0,
+    material: 'concrete',
   });
-  b.seat('s9_t1_bl', 'truss', 'steel', -2.6, y0, -1.5, 1.0, 3.0, 1.0, {
-    bondStrengthMultiplier: 0.76,
+  b.foundation('s9_w_out_pile', -outX, 0, 0.62, 2.8, 0.66, {
+    bottomY: -4.0,
+    material: 'steel',
   });
-  b.seat('s9_t1_br', 'truss', 'steel', 2.6, y0, -1.5, 1.0, 3.0, 1.0, {
-    bondStrengthMultiplier: 0.76,
+  b.foundation('s9_e_in_pile', inX, 0, 0.62, 2.8, 0.66, {
+    bottomY: -4.0,
+    material: 'concrete',
   });
-  const y1 = b.seat('s9_ks_base', 'keystone', 'brass', 0, y0, 0, 1.4, 3.0, 1.4, {
+  b.foundation('s9_e_out_pile', outX, 0, 0.62, 2.8, 0.66, {
+    bottomY: -4.0,
+    material: 'steel',
+  });
+  b.foundation('s9_riser_pile', 0, -1.8, 0.62, 5.75, 0.62, {
+    bottomY: -4.0,
+    material: 'steel',
+  });
+
+  // Central Derrick Base (y = 2.8 -> 5.4 on s9_core_dais): slender steel truss legs, firm timber bay
+  // stiffeners (preventing off-center Breach drift during fuse), and glowing brass resonance keystone
+  b.seat('s9_t1_cl', 'truss', 'steel', -1.42, yCore, 0, 0.48, 2.6, 0.3, {
+    bondStrengthMultiplier: 0.08,
+  });
+  b.seat('s9_t1_cr', 'truss', 'steel', 1.42, yCore, 0, 0.48, 2.6, 0.3, {
+    bondStrengthMultiplier: 0.08,
+  });
+  b.seat('s9_t1_bl', 'beam', 'timber', -0.8, yCore, 0, 0.66, 2.6, 0.28, {
+    bondStrengthMultiplier: 3.6,
+  });
+  b.seat('s9_t1_br', 'beam', 'timber', 0.8, yCore, 0, 0.66, 2.6, 0.28, {
+    bondStrengthMultiplier: 3.6,
+  });
+  const y1 = b.seat('s9_ks_base', 'keystone', 'brass', 0, yCore, 0, 0.78, 2.6, 0.34, {
     isKeystone: true,
-    bondStrengthMultiplier: 0.65,
+    bondStrengthMultiplier: 0.07,
   });
 
-  // Deck 1: sturdy horizontal steel truss girders + flush timber catwalk (z = -1.0..+1.0)
-  b.seat('s9_d1_f', 'truss', 'steel', 0, y1, 1.5, 6.4, 0.9, 1.0);
-  b.seat('s9_d1_b', 'truss', 'steel', 0, y1, -1.5, 6.4, 0.9, 1.0);
-  const y2 = b.seat('s9_cat1', 'beam', 'timber', 0, y1, 0, 6.4, 0.9, 2.0);
+  // Split Deck 1 timber catwalk transfer beams: [-1.72, -0.18] & [+0.18, +1.72] (0.36m center gap prevents arch wedging)
+  b.seat('s9_d1_cl', 'beam', 'timber', -0.95, y1, 0, 1.54, 0.5, 0.66, {
+    bondStrengthMultiplier: 0.05,
+  });
+  const y2 = b.seat('s9_d1_cr', 'beam', 'timber', 0.95, y1, 0, 1.54, 0.5, 0.66, {
+    bondStrengthMultiplier: 0.05,
+  });
 
-  // Tier 2: directly aligned vertical steel truss legs (zero mid-span sag!) + central steel truss spine
-  b.seat('s9_t2_fl', 'truss', 'steel', -2.4, y2, 1.5, 1.0, 3.0, 1.0);
-  b.seat('s9_t2_fr', 'truss', 'steel', 2.4, y2, 1.5, 1.0, 3.0, 1.0);
-  b.seat('s9_t2_bl', 'truss', 'steel', -2.4, y2, -1.5, 1.0, 3.0, 1.0);
-  b.seat('s9_t2_br', 'truss', 'steel', 2.4, y2, -1.5, 1.0, 3.0, 1.0);
-  const y3 = b.seat('s9_t2_core', 'truss', 'steel', 0, y2, 0, 1.0, 3.0, 1.0);
+  // Tier 2 Central Derrick (y = 5.9 -> 8.5): legs at +-0.76 strictly between keystone (+-0.39) & base legs (+-1.18)
+  b.seat('s9_t2_l', 'truss', 'steel', -0.76, y2, 0, 0.48, 2.6, 0.3, {
+    bondStrengthMultiplier: 0.16,
+  });
+  b.seat('s9_t2_r', 'truss', 'steel', 0.76, y2, 0, 0.48, 2.6, 0.3, {
+    bondStrengthMultiplier: 0.16,
+  });
+  // Non-load-bearing control cabin glass pane (2.35m tall -> 0.25m transom shadow reveal)
+  b.seat('s9_t2_glass', 'glassPane', 'glass', 0, y2, 0, 0.88, 2.35, 0.22);
+  const y3 = y2 + 2.6;
 
-  // Deck 2 (same girder & timber beam geometry reused!)
-  b.seat('s9_d2_f', 'truss', 'steel', 0, y3, 1.5, 6.4, 0.9, 1.0);
-  b.seat('s9_d2_b', 'truss', 'steel', 0, y3, -1.5, 6.4, 0.9, 1.0);
-  const y4 = b.seat('s9_cat2', 'beam', 'timber', 0, y3, 0, 6.4, 0.9, 2.0);
+  // Deck 2 Central Steel Truss Girder (y = 8.5 -> 9.18, reused on Crown)
+  const girderW = 2.8;
+  const y4 = b.seat('s9_d2_girder', 'truss', 'steel', 0, y3, 0, girderW, 0.68, 0.8);
 
-  // Tier 3: upper derrick legs + upper brass keystone node
-  b.seat('s9_t3_l', 'truss', 'steel', -1.8, y4, 0, 1.0, 2.8, 1.0);
-  b.seat('s9_t3_r', 'truss', 'steel', 1.8, y4, 0, 1.0, 2.8, 1.0);
-  const y5 = b.seat('s9_ks_upper', 'keystone', 'brass', 0, y4, 0, 1.2, 2.8, 1.2, {
+  // Tier 3 Upper Derrick Frame (y = 9.18 -> 11.78): reused steel truss legs + upper brass resonance keystone
+  const t3x = girderW * 0.375;
+  b.seat('s9_t3_l', 'truss', 'steel', -t3x, y4, 0, 0.48, 2.6, 0.3);
+  b.seat('s9_t3_r', 'truss', 'steel', t3x, y4, 0, 0.48, 2.6, 0.3);
+  const y5 = b.seat('s9_ks_upper', 'keystone', 'brass', 0, y4, 0, 0.78, 2.6, 0.34, {
     isKeystone: true,
-    bondStrengthMultiplier: 0.68,
+    bondStrengthMultiplier: 0.3,
   });
 
-  const y6 = b.seat('s9_crown', 'truss', 'steel', 0, y5, 0, 4.8, 0.9, 2.2);
+  // Crown Girder + Concrete Machinery House + Steel Mast + Brass Beacon (y = 11.78 -> 17.42)
+  const y6 = b.seat('s9_crown', 'truss', 'steel', 0, y5, 0, girderW, 0.68, 0.8);
+  const y7 = b.seat('s9_mach', 'box', 'concrete', 0, y6, 0, 2.08, 1.28, 1.14);
+  const y8 = b.seat('s9_mast', 'truss', 'steel', 0, y7, 0, 0.48, 2.6, 0.3);
+  b.seat('s9_beacon', 'lantern', 'brass', 0, y8, 0, 0.96, 1.08, 0.96);
 
-  // Tier 4: machinery house + derrick mast + beacon
-  const y7 = b.seat('s9_mach', 'box', 'concrete', 0, y6, 0, 2.8, 1.6, 2.0);
-  const y8 = b.seat('s9_mast', 'truss', 'steel', 0, y7, 0, 1.0, 1.8, 1.0);
-  b.seat('s9_beacon', 'lantern', 'brass', 0, y8, 0, 1.6, 1.6, 1.6);
+  // West & East Elevated Jack-Up Offshore Steel Truss Wings (x = +-3.32 .. +-5.24, y = 2.8 -> 8.32)
+  // Steel-on-concrete inner caisson bonds resist central Breach blasts across all fuse timings & perturbations
+  // while shearing cleanly under direct wing Breach Par-2 or Resonance (2.4x steel + host conduction).
+  const deckInnerX = inX - inW * 0.5;
+  const deckOuterX = outX + outW * 0.5 + 0.14;
+  const deckW = deckOuterX - deckInnerX;
+  const deckX = 0.5 * (deckInnerX + deckOuterX);
+  const lanX = 0.5 * (inX + outX) + 0.2;
+
+  for (const side of ['w', 'e'] as const) {
+    const sign = side === 'w' ? -1 : 1;
+    b.seat(`s9_${side}_in`, 'truss', 'steel', sign * inX, yWing, 0, inW, 4.0, inD, {
+      bondStrengthMultiplier: 1.94,
+    });
+    const yw1 = b.seat(`s9_${side}_out`, 'truss', 'steel', sign * outX, yWing, 0, outW, 4.0, outD, {
+      bondStrengthMultiplier: 0.66,
+    });
+    const yw2 = b.seat(`s9_${side}_deck`, 'truss', 'steel', sign * deckX, yw1, 0, deckW, 0.44, 0.62, {
+      bondStrengthMultiplier: 1.0,
+    });
+    b.seat(`s9_${side}_lan`, 'lantern', 'brass', sign * lanX, yw2, 0, 0.96, 1.08, 0.96, {
+      bondStrengthMultiplier: 5.0,
+    });
+  }
 
   return {
     id: 9,
@@ -664,9 +741,9 @@ function buildStage9SteelTrussDerrick(): StageDefinition {
     parShots: 2,
     collapseThreshold: DEFAULT_COLLAPSE_THRESHOLD,
     allowedOrdnance: ALL_ORDNANCE.slice(),
-    foundationHeight: 1.8,
-    cameraDistance: 30,
-    cameraTargetY: 8.6,
+    foundationHeight: 2.0,
+    cameraDistance: 42,
+    cameraTargetY: 9.2,
     blocks: b.build(),
   };
 }
@@ -832,74 +909,100 @@ function buildStage11MonolithPrismVault(): StageDefinition {
 
 function buildStage12GrandSeaCitadel(): StageDefinition {
   const b = new StageBuilder();
-  // Uses ALL 9 BlockShapes and ALL 6 MaterialKinds while staying <= 13 archetypes
-  const y0 = b.foundation('s12_plinth', 0, 0, 14.4, 2.0, 6.6, { material: 'concrete' });
-
-  // Lower Fortress Bastion (y = 2.0 -> 5.6)
-  b.seat('s12_b_p1', 'pillar', 'concrete', -6.0, y0, 0, 1.1, 2.8, 1.1, {
-    bondStrengthMultiplier: 0.68,
-  });
-  b.seat('s12_b_p2', 'pillar', 'concrete', -2.4, y0, 0, 1.1, 2.8, 1.1, {
-    bondStrengthMultiplier: 0.68,
-  });
-  b.seat('s12_b_p3', 'pillar', 'concrete', 2.4, y0, 0, 1.1, 2.8, 1.1, {
-    bondStrengthMultiplier: 0.68,
-  });
-  b.seat('s12_b_p4', 'pillar', 'concrete', 6.0, y0, 0, 1.1, 2.8, 1.1, {
-    bondStrengthMultiplier: 0.68,
-  });
-  // Flanking arches between x = ±6.0 and ±2.4
-  b.seat('s12_b_al', 'arch', 'limestone', -4.2, y0, 0, 2.5, 2.8, 2.0, {
-    bondStrengthMultiplier: 0.72,
-  });
-  b.seat('s12_b_ar', 'arch', 'limestone', 4.2, y0, 0, 2.5, 2.8, 2.0, {
-    bondStrengthMultiplier: 0.72,
-  });
-  // Central glowing brass keystone gate (reused archetype across bastion & keep)
-  const y1 = b.seat('s12_ks_gate', 'keystone', 'brass', 0, y0, 0, 1.4, 2.8, 1.8, {
-    isKeystone: true,
-    bondStrengthMultiplier: 0.6,
+  // Uses ALL 9 BlockShapes and ALL 6 MaterialKinds while staying <= 17 archetypes (34 batch draw calls <= 36).
+  // Compact reef plinth (d=1.80) + slender gatehouse dais (w=4.20, d=0.80) flush with keep depth
+  // so sheared central keep masonry tumbles cleanly into the waves.
+  const y0 = b.foundation('s12_plinth', 0, 0, 14.4, 2.0, 1.8, { material: 'concrete' });
+  const yGate = b.foundation('s12_gate_dais', 0, 0, 4.2, 3.55, 0.8, {
+    bottomY: 2.0,
+    material: 'concrete',
   });
 
-  // Bastion deck beams spanning flush x = -7.2 -> +7.2
-  b.seat('s12_deck_l', 'beam', 'concrete', -4.8, y1, 0, 4.8, 0.8, 3.0);
-  b.seat('s12_deck_c', 'beam', 'concrete', 0, y1, 0, 4.8, 0.8, 3.0);
-  const y2 = b.seat('s12_deck_r', 'beam', 'concrete', 4.8, y1, 0, 4.8, 0.8, 3.0);
+  // Flanking Bastion Arcade (y = 2.0 -> 5.75) flush with Gatehouse top for a unified battlement deck
+  b.seat('s12_b_p1', 'pillar', 'concrete', -6.15, y0, 0, 0.85, 3.75, 0.85, {
+    bondStrengthMultiplier: 0.36,
+  });
+  b.seat('s12_b_p4', 'pillar', 'concrete', 6.15, y0, 0, 0.85, 3.75, 0.85, {
+    bondStrengthMultiplier: 0.36,
+  });
+  // Low-friction slender brass bastion arches spanning x in [+-2.24, +-4.12], y in [2.0, 5.75]
+  // Clean 0.14 m clearance from s12_gate_dais (+-2.10) & 0.16 m from s12_b_p2/p3 (+-2.08)
+  b.seat('s12_b_al', 'arch', 'brass', -3.18, y0, 0, 1.88, 3.75, 0.3, {
+    bondStrengthMultiplier: 0.08,
+  });
+  const yFlank = b.seat('s12_b_ar', 'arch', 'brass', 3.18, y0, 0, 1.88, 3.75, 0.3, {
+    bondStrengthMultiplier: 0.08,
+  });
 
-  // Flanking Twin Turrets at x = ±5.0 (near plinth edge so they topple cleanly into the waves)
+  // Flanking Bastion Decks + Twin Coastal Turrets (y = 5.75 -> 6.40, turrets at x = +-4.42)
+  b.seat('s12_deck_l', 'beam', 'timber', -4.55, yFlank, 0, 4.1, 0.65, 1.5, {
+    bondStrengthMultiplier: 0.14,
+  });
+  const y2 = b.seat('s12_deck_r', 'beam', 'timber', 4.55, yFlank, 0, 4.1, 0.65, 1.5, {
+    bondStrengthMultiplier: 0.14,
+  });
+
   for (const side of ['w', 'e'] as const) {
-    const tx = side === 'w' ? -5.0 : 5.0;
-    const yt1 = b.seat(`s12_tur_${side}_c1`, 'cylinder', 'limestone', tx, y2, 0, 2.8, 3.0, 2.8);
-    const yt2 = b.seat(`s12_tur_${side}_gal`, 'beam', 'timber', tx, yt1, 0, 3.2, 0.7, 3.2);
-    const yt3 = b.seat(`s12_tur_${side}_c2`, 'cylinder', 'concrete', tx, yt2, 0, 2.4, 2.6, 2.4);
-    b.seat(`s12_tur_${side}_lan`, 'lantern', 'brass', tx, yt3, 0, 2.2, 2.6, 2.2);
+    const tx = side === 'w' ? -4.42 : 4.42;
+    const yt1 = b.seat(`s12_tur_${side}_c1`, 'cylinder', 'limestone', tx, y2, 0, 1.5, 2.5, 1.5);
+    const yt2 = b.seat(`s12_tur_${side}_gal`, 'beam', 'timber', tx, yt1, 0, 1.9, 0.6, 1.9);
+    const yt3 = b.seat(`s12_tur_${side}_c2`, 'cylinder', 'limestone', tx, yt2, 0, 1.5, 2.5, 1.5);
+    b.seat(`s12_tur_${side}_lan`, 'lantern', 'brass', tx, yt3, 0, 1.5, 2.0, 1.5);
   }
 
-  // Central Keep Tier 2: steel pillars + glass hall + 2nd brass keystone (same archetype!) + steel truss floor
-  b.seat('s12_k2_pl', 'pillar', 'steel', -2.6, y2, 0, 0.9, 2.8, 0.9);
-  b.seat('s12_k2_pr', 'pillar', 'steel', 2.6, y2, 0, 0.9, 2.8, 0.9);
-  b.seat('s12_k2_gl', 'glassPane', 'glass', -1.42, y2, 0, 1.45, 2.8, 0.35);
-  b.seat('s12_k2_gr', 'glassPane', 'glass', 1.42, y2, 0, 1.45, 2.8, 0.35);
-  const y3 = b.seat('s12_ks_hall', 'keystone', 'brass', 0, y2, 0, 1.4, 2.8, 1.8, {
+  // Central Gatehouse Bastion on raised dais (y = 3.55 -> 5.75, center y = 4.65)
+  // Low-friction brass trusses spanning x in [+-1.20, +-2.08] (reused on Tier 4)
+  b.seat('s12_b_p2', 'truss', 'brass', -1.64, yGate, 0, 0.88, 2.2, 0.3, {
+    bondStrengthMultiplier: 0.07,
+  });
+  b.seat('s12_b_p3', 'truss', 'brass', 1.64, yGate, 0, 0.88, 2.2, 0.3, {
+    bondStrengthMultiplier: 0.07,
+  });
+  // Slender central load-bearing brass keystone gate (reused on Tier 3 hall keystone)
+  const y1 = b.seat('s12_ks_gate', 'keystone', 'brass', 0, yGate, 0, 0.8, 2.2, 0.36, {
     isKeystone: true,
-    bondStrengthMultiplier: 0.65,
+    bondStrengthMultiplier: 0.08,
   });
 
-  const y4 = b.seat('s12_k2_truss', 'truss', 'steel', 0, y3, 0, 6.0, 0.8, 2.8);
+  // Split central keep bridge beams ([-1.92, -0.16] & [+0.16, +1.92], CoM at +-1.04 strictly inside +-1.20)
+  b.seat('s12_deck_cl', 'beam', 'timber', -1.04, y1, 0, 1.76, 0.55, 0.66, {
+    bondStrengthMultiplier: 0.05,
+  });
+  const y2c = b.seat('s12_deck_cr', 'beam', 'timber', 1.04, y1, 0, 1.76, 0.55, 0.66, {
+    bondStrengthMultiplier: 0.05,
+  });
 
-  // Central Keep Tier 3: twin limestone arches + limestone beam roof
-  b.seat('s12_k3_al', 'arch', 'limestone', -1.3, y4, 0, 2.5, 2.8, 2.0);
-  const y5 = b.seat('s12_k3_ar', 'arch', 'limestone', 1.3, y4, 0, 2.5, 2.8, 2.0);
-  const y6 = b.seat('s12_k3_roof', 'beam', 'limestone', 0, y5, 0, 5.6, 0.8, 2.6);
+  // Central Keep Tier 2: steel pillars at +-0.76 ([-1.02, -0.50] & [+0.50, +1.02])
+  // Strictly between s12_ks_gate (+-0.40) and s12_b_p2/p3 (+-1.20): removing ANY of the 3 collapses the Keep
+  b.seat('s12_k2_pl', 'pillar', 'steel', -0.76, y2c, 0, 0.52, 2.4, 0.52, {
+    bondStrengthMultiplier: 0.18,
+  });
+  b.seat('s12_k2_pr', 'pillar', 'steel', 0.76, y2c, 0, 0.52, 2.4, 0.52, {
+    bondStrengthMultiplier: 0.18,
+  });
+  b.seat('s12_k2_gl', 'glassPane', 'glass', -1.46, y2c, 0, 0.56, 2.15, 0.24);
+  b.seat('s12_k2_gr', 'glassPane', 'glass', 1.46, y2c, 0, 0.56, 2.15, 0.24);
+  const y3 = y2c + 2.4;
 
-  // Central Keep Tier 4: steel truss spires + clerestory glass (same glassPane archetype!) + cap + grand apex lantern
-  b.seat('s12_k4_tl', 'truss', 'steel', -1.2, y6, 0, 0.9, 2.8, 0.9);
-  b.seat('s12_k4_tr', 'truss', 'steel', 1.2, y6, 0, 0.9, 2.8, 0.9);
-  b.seat('s12_k4_g', 'glassPane', 'glass', 0, y6, 0, 1.45, 2.8, 0.35);
-  const y7 = y6 + 2.8;
+  const y4 = b.seat('s12_k2_truss', 'truss', 'steel', 0, y3, 0, 3.4, 0.5, 0.66);
 
-  const y8 = b.seat('s12_k4_cap', 'box', 'concrete', 0, y7, 0, 4.0, 0.8, 2.4);
-  b.seat('s12_apex', 'lantern', 'brass', 0, y8, 0, 2.2, 2.6, 2.2);
+  // Central Keep Tier 3: substantial limestone arches flanking the 2nd brass hall keystone + timber beam roof (reused!)
+  b.seat('s12_k3_al', 'arch', 'limestone', -1.1, y4, 0, 1.3, 2.2, 0.95);
+  b.seat('s12_k3_ar', 'arch', 'limestone', 1.1, y4, 0, 1.3, 2.2, 0.95);
+  const y5 = b.seat('s12_ks_hall', 'keystone', 'brass', 0, y4, 0, 0.8, 2.2, 0.36, {
+    isKeystone: true,
+    bondStrengthMultiplier: 0.36,
+  });
+  const y6 = b.seat('s12_k3_roof', 'beam', 'timber', 0, y5, 0, 1.76, 0.55, 0.66);
+
+  // Central Keep Tier 4: brass truss spires (reused!) + clerestory glass + timber cap (reused!) + apex lantern (reused!)
+  b.seat('s12_k4_tl', 'truss', 'brass', -0.8, y6, 0, 0.88, 2.2, 0.3);
+  b.seat('s12_k4_tr', 'truss', 'brass', 0.8, y6, 0, 0.88, 2.2, 0.3);
+  b.seat('s12_k4_g', 'glassPane', 'glass', 0, y6, 0, 0.56, 2.15, 0.24);
+  const y7 = y6 + 2.2;
+
+  const y8 = b.seat('s12_k4_cap', 'beam', 'timber', 0, y7, 0, 1.76, 0.55, 0.66);
+  b.seat('s12_apex', 'lantern', 'brass', 0, y8, 0, 1.5, 2.0, 1.5);
 
   return {
     id: 12,

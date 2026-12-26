@@ -43,6 +43,15 @@ interface ActiveVoice {
   readonly release: () => void;
 }
 
+interface AllocatedVoice {
+  ctx: AudioContext;
+  now: number;
+  voiceGain: GainNode;
+  registerSource: (src: AudioScheduledSourceNode) => void;
+  finish: (primarySource: AudioScheduledSourceNode | null) => void;
+  release: () => void;
+}
+
 interface TimeoutHandleLike {
   unref?: () => void;
 }
@@ -258,7 +267,22 @@ export class AudioEngine {
       return false;
     }
 
+    if (
+      this.ctx &&
+      (this.ctx.state as string) === 'running' &&
+      this.unlocked &&
+      this.unlockPrimeDone
+    ) {
+      return true;
+    }
+
     this.configureIosAudioSession();
+
+    if (this.ctx && (this.ctx.state as string) === 'closed') {
+      this.cleanupAudioGraph(false);
+      this.unlocked = false;
+      this.unlockPrimeDone = false;
+    }
 
     if (!this.ctx) {
       try {
@@ -269,11 +293,31 @@ export class AudioEngine {
       if (!this.ctx) {
         return false;
       }
-      this.initAudioGraph(this.ctx);
+      if ((this.ctx.state as string) === 'closed') {
+        this.cleanupAudioGraph(false);
+        this.unlocked = false;
+        return false;
+      }
+      try {
+        this.initAudioGraph(this.ctx);
+      } catch {
+        this.cleanupAudioGraph(true);
+        return false;
+      }
+    }
+
+    if (!this.ctx || (this.ctx.state as string) === 'closed') {
+      this.cleanupAudioGraph(false);
+      this.unlocked = false;
+      return false;
     }
 
     try {
-      if (this.ctx.state === 'suspended' && typeof this.ctx.resume === 'function') {
+      const state = this.ctx.state as string;
+      if (
+        (state === 'suspended' || state === 'interrupted') &&
+        typeof this.ctx.resume === 'function'
+      ) {
         void Promise.resolve(this.ctx.resume()).catch(() => {});
       }
     } catch {
@@ -300,7 +344,12 @@ export class AudioEngine {
   }
 
   public isUnlocked(): boolean {
-    return this.unlocked && !this.disposed && this.ctx !== null;
+    return (
+      this.unlocked &&
+      !this.disposed &&
+      this.ctx !== null &&
+      (this.ctx.state as string) !== 'closed'
+    );
   }
 
   public isMuted(): boolean {
@@ -320,7 +369,7 @@ export class AudioEngine {
       return;
     }
     this.hidden = Boolean(hidden);
-    if (!this.ctx) {
+    if (!this.ctx || (this.ctx.state as string) === 'closed') {
       return;
     }
 
@@ -427,58 +476,56 @@ export class AudioEngine {
     const duration = 0.35 + energy * 0.35;
     const priority: VoicePriority = energy < 0.25 ? 'low' : 'normal';
 
-    const voice = this.allocateVoice(duration, priority);
-    if (!voice) return;
-    const { ctx, now, voiceGain, registerSource, finish } = voice;
+    this.withVoice(duration, priority, ({ ctx, now, voiceGain, registerSource, finish }) => {
+      // Plunge sub thump
+      const plungeOsc = ctx.createOscillator();
+      const plungeGain = ctx.createGain();
+      plungeOsc.type = 'sine';
+      scheduleExpRamp(plungeOsc.frequency, 130 + energy * 30, 44, now, now + 0.16);
+      scheduleGainEnv(plungeGain.gain, 0.34 * energy, now, 0.005, 0.18);
+      plungeOsc.connect(plungeGain);
+      plungeGain.connect(voiceGain);
+      plungeOsc.start(now);
+      plungeOsc.stop(now + 0.19);
+      registerSource(plungeOsc);
 
-    // Plunge sub thump
-    const plungeOsc = ctx.createOscillator();
-    const plungeGain = ctx.createGain();
-    plungeOsc.type = 'sine';
-    scheduleExpRamp(plungeOsc.frequency, 130 + energy * 30, 44, now, now + 0.16);
-    scheduleGainEnv(plungeGain.gain, 0.34 * energy, now, 0.005, 0.18);
-    plungeOsc.connect(plungeGain);
-    plungeGain.connect(voiceGain);
-    plungeOsc.start(now);
-    plungeOsc.stop(now + 0.19);
-    registerSource(plungeOsc);
+      // Spray noise swell
+      let primary: AudioScheduledSourceNode = plungeOsc;
+      if (this.whiteBuffer) {
+        const spraySrc = ctx.createBufferSource();
+        spraySrc.buffer = this.whiteBuffer;
+        const bpf = ctx.createBiquadFilter();
+        bpf.type = 'bandpass';
+        bpf.Q.value = 0.9;
+        scheduleExpRamp(bpf.frequency, 450, 1750, now, now + 0.09);
+        scheduleExpRamp(bpf.frequency, 1750, 580, now + 0.09, now + duration);
+        const sprayGain = ctx.createGain();
+        scheduleGainEnv(sprayGain.gain, 0.42 * energy, now, 0.02, duration);
+        spraySrc.connect(bpf);
+        bpf.connect(sprayGain);
+        sprayGain.connect(voiceGain);
+        spraySrc.start(now, this.noiseOffset(0.4));
+        spraySrc.stop(now + duration);
+        registerSource(spraySrc);
+        primary = spraySrc;
+      }
 
-    // Spray noise swell
-    let primary: AudioScheduledSourceNode = plungeOsc;
-    if (this.whiteBuffer) {
-      const spraySrc = ctx.createBufferSource();
-      spraySrc.buffer = this.whiteBuffer;
-      const bpf = ctx.createBiquadFilter();
-      bpf.type = 'bandpass';
-      bpf.Q.value = 0.9;
-      scheduleExpRamp(bpf.frequency, 450, 1750, now, now + 0.09);
-      scheduleExpRamp(bpf.frequency, 1750, 580, now + 0.09, now + duration);
-      const sprayGain = ctx.createGain();
-      scheduleGainEnv(sprayGain.gain, 0.42 * energy, now, 0.02, duration);
-      spraySrc.connect(bpf);
-      bpf.connect(sprayGain);
-      sprayGain.connect(voiceGain);
-      spraySrc.start(now, this.noiseOffset(0.4));
-      spraySrc.stop(now + duration);
-      registerSource(spraySrc);
-      primary = spraySrc;
-    }
+      // Heavy debris bubble chirp
+      if (mass > 400) {
+        const bubbleOsc = ctx.createOscillator();
+        const bubbleGain = ctx.createGain();
+        bubbleOsc.type = 'sine';
+        scheduleExpRamp(bubbleOsc.frequency, 240, 520, now + 0.07, now + 0.24);
+        scheduleGainEnv(bubbleGain.gain, 0.18 * energy, now + 0.07, 0.01, 0.18);
+        bubbleOsc.connect(bubbleGain);
+        bubbleGain.connect(voiceGain);
+        bubbleOsc.start(now + 0.07);
+        bubbleOsc.stop(now + 0.26);
+        registerSource(bubbleOsc);
+      }
 
-    // Heavy debris bubble chirp
-    if (mass > 400) {
-      const bubbleOsc = ctx.createOscillator();
-      const bubbleGain = ctx.createGain();
-      bubbleOsc.type = 'sine';
-      scheduleExpRamp(bubbleOsc.frequency, 240, 520, now + 0.07, now + 0.24);
-      scheduleGainEnv(bubbleGain.gain, 0.18 * energy, now + 0.07, 0.01, 0.18);
-      bubbleOsc.connect(bubbleGain);
-      bubbleGain.connect(voiceGain);
-      bubbleOsc.start(now + 0.07);
-      bubbleOsc.stop(now + 0.26);
-      registerSource(bubbleOsc);
-    }
-
-    finish(primary);
+      finish(primary);
+    });
   }
 
   public playLaunch(kind: OrdnanceKind): void {
@@ -486,91 +533,89 @@ export class AudioEngine {
       return;
     }
     const duration = kind === 'vortex' ? 0.28 : kind === 'resonance' ? 0.25 : 0.22;
-    const voice = this.allocateVoice(duration, 'high');
-    if (!voice) return;
-    const { ctx, now, voiceGain, registerSource, finish } = voice;
+    this.withVoice(duration, 'high', ({ ctx, now, voiceGain, registerSource, finish }) => {
+      const osc = ctx.createOscillator();
+      const oscGain = ctx.createGain();
+      let primary: AudioScheduledSourceNode = osc;
 
-    const osc = ctx.createOscillator();
-    const oscGain = ctx.createGain();
-    let primary: AudioScheduledSourceNode = osc;
+      if (kind === 'breach') {
+        osc.type = 'triangle';
+        scheduleExpRamp(osc.frequency, 240, 120, now, now + 0.14);
+        scheduleGainEnv(oscGain.gain, 0.36, now, 0.004, 0.16);
 
-    if (kind === 'breach') {
-      osc.type = 'triangle';
-      scheduleExpRamp(osc.frequency, 240, 120, now, now + 0.14);
-      scheduleGainEnv(oscGain.gain, 0.36, now, 0.004, 0.16);
+        const latch = ctx.createOscillator();
+        const latchGain = ctx.createGain();
+        latch.type = 'sine';
+        latch.frequency.value = 1400;
+        scheduleGainEnv(latchGain.gain, 0.14, now + 0.06, 0.003, 0.07);
+        latch.connect(latchGain);
+        latchGain.connect(voiceGain);
+        latch.start(now + 0.06);
+        latch.stop(now + 0.14);
+        registerSource(latch);
+      } else if (kind === 'resonance') {
+        osc.type = 'sine';
+        scheduleExpRamp(osc.frequency, 520, 880, now, now + 0.22);
+        scheduleGainEnv(oscGain.gain, 0.28, now, 0.005, 0.24);
 
-      const latch = ctx.createOscillator();
-      const latchGain = ctx.createGain();
-      latch.type = 'sine';
-      latch.frequency.value = 1400;
-      scheduleGainEnv(latchGain.gain, 0.14, now + 0.06, 0.003, 0.07);
-      latch.connect(latchGain);
-      latchGain.connect(voiceGain);
-      latch.start(now + 0.06);
-      latch.stop(now + 0.14);
-      registerSource(latch);
-    } else if (kind === 'resonance') {
-      osc.type = 'sine';
-      scheduleExpRamp(osc.frequency, 520, 880, now, now + 0.22);
-      scheduleGainEnv(oscGain.gain, 0.28, now, 0.005, 0.24);
+        const overtone = ctx.createOscillator();
+        const overGain = ctx.createGain();
+        overtone.type = 'sine';
+        overtone.frequency.value = 1040;
+        scheduleGainEnv(overGain.gain, 0.16, now, 0.005, 0.2);
+        overtone.connect(overGain);
+        overGain.connect(voiceGain);
+        overtone.start(now);
+        overtone.stop(now + 0.22);
+        registerSource(overtone);
+      } else if (kind === 'vortex') {
+        osc.type = 'sawtooth';
+        const lpf = ctx.createBiquadFilter();
+        lpf.type = 'lowpass';
+        lpf.frequency.value = 900;
+        scheduleExpRamp(osc.frequency, 360, 140, now, now + 0.13);
+        scheduleExpRamp(osc.frequency, 140, 420, now + 0.13, now + 0.26);
+        scheduleGainEnv(oscGain.gain, 0.26, now, 0.008, 0.27);
+        osc.connect(lpf);
+        lpf.connect(oscGain);
+        oscGain.connect(voiceGain);
+        osc.start(now);
+        osc.stop(now + 0.28);
+        registerSource(osc);
+        finish(osc);
+        return;
+      } else {
+        // slug rail thump + air rush
+        osc.type = 'triangle';
+        scheduleExpRamp(osc.frequency, 180, 52, now, now + 0.15);
+        scheduleGainEnv(oscGain.gain, 0.42, now, 0.003, 0.17);
 
-      const overtone = ctx.createOscillator();
-      const overGain = ctx.createGain();
-      overtone.type = 'sine';
-      overtone.frequency.value = 1040;
-      scheduleGainEnv(overGain.gain, 0.16, now, 0.005, 0.2);
-      overtone.connect(overGain);
-      overGain.connect(voiceGain);
-      overtone.start(now);
-      overtone.stop(now + 0.22);
-      registerSource(overtone);
-    } else if (kind === 'vortex') {
-      osc.type = 'sawtooth';
-      const lpf = ctx.createBiquadFilter();
-      lpf.type = 'lowpass';
-      lpf.frequency.value = 900;
-      scheduleExpRamp(osc.frequency, 360, 140, now, now + 0.13);
-      scheduleExpRamp(osc.frequency, 140, 420, now + 0.13, now + 0.26);
-      scheduleGainEnv(oscGain.gain, 0.26, now, 0.008, 0.27);
-      osc.connect(lpf);
-      lpf.connect(oscGain);
+        if (this.whiteBuffer) {
+          const rush = ctx.createBufferSource();
+          rush.buffer = this.whiteBuffer;
+          const bpf = ctx.createBiquadFilter();
+          bpf.type = 'bandpass';
+          bpf.frequency.value = 1100;
+          bpf.Q.value = 1.4;
+          const rushGain = ctx.createGain();
+          scheduleGainEnv(rushGain.gain, 0.22, now, 0.006, 0.18);
+          rush.connect(bpf);
+          bpf.connect(rushGain);
+          rushGain.connect(voiceGain);
+          rush.start(now, this.noiseOffset(0.3));
+          rush.stop(now + 0.2);
+          registerSource(rush);
+          primary = rush;
+        }
+      }
+
+      osc.connect(oscGain);
       oscGain.connect(voiceGain);
       osc.start(now);
-      osc.stop(now + 0.28);
+      osc.stop(now + duration);
       registerSource(osc);
-      finish(osc);
-      return;
-    } else {
-      // slug rail thump + air rush
-      osc.type = 'triangle';
-      scheduleExpRamp(osc.frequency, 180, 52, now, now + 0.15);
-      scheduleGainEnv(oscGain.gain, 0.42, now, 0.003, 0.17);
-
-      if (this.whiteBuffer) {
-        const rush = ctx.createBufferSource();
-        rush.buffer = this.whiteBuffer;
-        const bpf = ctx.createBiquadFilter();
-        bpf.type = 'bandpass';
-        bpf.frequency.value = 1100;
-        bpf.Q.value = 1.4;
-        const rushGain = ctx.createGain();
-        scheduleGainEnv(rushGain.gain, 0.22, now, 0.006, 0.18);
-        rush.connect(bpf);
-        bpf.connect(rushGain);
-        rushGain.connect(voiceGain);
-        rush.start(now, this.noiseOffset(0.3));
-        rush.stop(now + 0.2);
-        registerSource(rush);
-        primary = rush;
-      }
-    }
-
-    osc.connect(oscGain);
-    oscGain.connect(voiceGain);
-    osc.start(now);
-    osc.stop(now + duration);
-    registerSource(osc);
-    finish(primary);
+      finish(primary);
+    });
   }
 
   public playExplosion(ev: OrdnanceExplosionEvent): void {
@@ -582,170 +627,168 @@ export class AudioEngine {
     const scale = clamp(Math.log1p(strength / 20_000) / 2.0, 0.45, 1.0);
     const duration = kind === 'breach' ? 0.68 : kind === 'vortex' ? 0.65 : kind === 'resonance' ? 0.5 : 0.38;
 
-    const voice = this.allocateVoice(duration, 'high');
-    if (!voice) return;
-    const { ctx, now, voiceGain, registerSource, finish } = voice;
+    this.withVoice(duration, 'high', ({ ctx, now, voiceGain, registerSource, finish }) => {
+      if (kind === 'breach') {
+        const sub = ctx.createOscillator();
+        const subGain = ctx.createGain();
+        sub.type = 'sine';
+        scheduleExpRamp(sub.frequency, 110, 26, now, now + 0.55);
+        scheduleGainEnv(subGain.gain, 0.65 * scale, now, 0.004, 0.58);
+        sub.connect(subGain);
+        subGain.connect(voiceGain);
+        sub.start(now);
+        sub.stop(now + 0.6);
+        registerSource(sub);
 
-    if (kind === 'breach') {
-      const sub = ctx.createOscillator();
-      const subGain = ctx.createGain();
-      sub.type = 'sine';
-      scheduleExpRamp(sub.frequency, 110, 26, now, now + 0.55);
-      scheduleGainEnv(subGain.gain, 0.65 * scale, now, 0.004, 0.58);
-      sub.connect(subGain);
-      subGain.connect(voiceGain);
-      sub.start(now);
-      sub.stop(now + 0.6);
-      registerSource(sub);
+        let primary: AudioScheduledSourceNode = sub;
+        if (this.brownBuffer) {
+          const rumble = ctx.createBufferSource();
+          rumble.buffer = this.brownBuffer;
+          const lpf = ctx.createBiquadFilter();
+          lpf.type = 'lowpass';
+          scheduleExpRamp(lpf.frequency, 950, 120, now, now + 0.65);
+          const rGain = ctx.createGain();
+          scheduleGainEnv(rGain.gain, 0.55 * scale, now, 0.006, 0.66);
+          rumble.connect(lpf);
+          lpf.connect(rGain);
+          rGain.connect(voiceGain);
+          rumble.start(now, this.noiseOffset(0.5));
+          rumble.stop(now + 0.68);
+          registerSource(rumble);
+          primary = rumble;
+        }
 
-      let primary: AudioScheduledSourceNode = sub;
-      if (this.brownBuffer) {
-        const rumble = ctx.createBufferSource();
-        rumble.buffer = this.brownBuffer;
-        const lpf = ctx.createBiquadFilter();
-        lpf.type = 'lowpass';
-        scheduleExpRamp(lpf.frequency, 950, 120, now, now + 0.65);
-        const rGain = ctx.createGain();
-        scheduleGainEnv(rGain.gain, 0.55 * scale, now, 0.006, 0.66);
-        rumble.connect(lpf);
-        lpf.connect(rGain);
-        rGain.connect(voiceGain);
-        rumble.start(now, this.noiseOffset(0.5));
-        rumble.stop(now + 0.68);
-        registerSource(rumble);
-        primary = rumble;
-      }
+        if (this.whiteBuffer) {
+          const crack = ctx.createBufferSource();
+          crack.buffer = this.whiteBuffer;
+          const bpf = ctx.createBiquadFilter();
+          bpf.type = 'bandpass';
+          bpf.frequency.value = 1600;
+          const cGain = ctx.createGain();
+          scheduleGainEnv(cGain.gain, 0.38 * scale, now, 0.002, 0.065);
+          crack.connect(bpf);
+          bpf.connect(cGain);
+          cGain.connect(voiceGain);
+          crack.start(now, this.noiseOffset(0.2));
+          crack.stop(now + 0.07);
+          registerSource(crack);
+        }
 
-      if (this.whiteBuffer) {
-        const crack = ctx.createBufferSource();
-        crack.buffer = this.whiteBuffer;
-        const bpf = ctx.createBiquadFilter();
-        bpf.type = 'bandpass';
-        bpf.frequency.value = 1600;
-        const cGain = ctx.createGain();
-        scheduleGainEnv(cGain.gain, 0.38 * scale, now, 0.002, 0.065);
-        crack.connect(bpf);
-        bpf.connect(cGain);
-        cGain.connect(voiceGain);
-        crack.start(now, this.noiseOffset(0.2));
-        crack.stop(now + 0.07);
-        registerSource(crack);
-      }
+        finish(primary);
+      } else if (kind === 'vortex') {
+        // Inward pull (0..0.28s) -> outward snap (0.28..0.64s)
+        const sweep = ctx.createOscillator();
+        const sweepGain = ctx.createGain();
+        sweep.type = 'sine';
+        scheduleExpRamp(sweep.frequency, 75, 380, now, now + 0.28);
+        scheduleExpRamp(sweep.frequency, 160, 30, now + 0.28, now + 0.62);
+        scheduleGainEnv(sweepGain.gain, 0.52 * scale, now, 0.04, 0.63);
+        sweep.connect(sweepGain);
+        sweepGain.connect(voiceGain);
+        sweep.start(now);
+        sweep.stop(now + 0.64);
+        registerSource(sweep);
 
-      finish(primary);
-    } else if (kind === 'vortex') {
-      // Inward pull (0..0.28s) -> outward snap (0.28..0.64s)
-      const sweep = ctx.createOscillator();
-      const sweepGain = ctx.createGain();
-      sweep.type = 'sine';
-      scheduleExpRamp(sweep.frequency, 75, 380, now, now + 0.28);
-      scheduleExpRamp(sweep.frequency, 160, 30, now + 0.28, now + 0.62);
-      scheduleGainEnv(sweepGain.gain, 0.52 * scale, now, 0.04, 0.63);
-      sweep.connect(sweepGain);
-      sweepGain.connect(voiceGain);
-      sweep.start(now);
-      sweep.stop(now + 0.64);
-      registerSource(sweep);
+        let primary: AudioScheduledSourceNode = sweep;
+        if (this.pinkBuffer) {
+          const pull = ctx.createBufferSource();
+          pull.buffer = this.pinkBuffer;
+          const bpf = ctx.createBiquadFilter();
+          bpf.type = 'bandpass';
+          bpf.Q.value = 4.0;
+          scheduleExpRamp(bpf.frequency, 180, 1600, now, now + 0.28);
+          const pGain = ctx.createGain();
+          scheduleGainEnv(pGain.gain, 0.36 * scale, now, 0.02, 0.3);
+          pull.connect(bpf);
+          bpf.connect(pGain);
+          pGain.connect(voiceGain);
+          pull.start(now, this.noiseOffset(0.4));
+          pull.stop(now + 0.31);
+          registerSource(pull);
+        }
 
-      let primary: AudioScheduledSourceNode = sweep;
-      if (this.pinkBuffer) {
-        const pull = ctx.createBufferSource();
-        pull.buffer = this.pinkBuffer;
-        const bpf = ctx.createBiquadFilter();
-        bpf.type = 'bandpass';
-        bpf.Q.value = 4.0;
-        scheduleExpRamp(bpf.frequency, 180, 1600, now, now + 0.28);
-        const pGain = ctx.createGain();
-        scheduleGainEnv(pGain.gain, 0.36 * scale, now, 0.02, 0.3);
-        pull.connect(bpf);
-        bpf.connect(pGain);
-        pGain.connect(voiceGain);
-        pull.start(now, this.noiseOffset(0.4));
-        pull.stop(now + 0.31);
-        registerSource(pull);
-      }
+        if (this.whiteBuffer) {
+          const snap = ctx.createBufferSource();
+          snap.buffer = this.whiteBuffer;
+          const hpf = ctx.createBiquadFilter();
+          hpf.type = 'highpass';
+          hpf.frequency.value = 1200;
+          const sGain = ctx.createGain();
+          scheduleGainEnv(sGain.gain, 0.34 * scale, now + 0.28, 0.004, 0.34);
+          snap.connect(hpf);
+          hpf.connect(sGain);
+          sGain.connect(voiceGain);
+          snap.start(now + 0.28, this.noiseOffset(0.3));
+          snap.stop(now + 0.65);
+          registerSource(snap);
+          primary = snap;
+        }
 
-      if (this.whiteBuffer) {
-        const snap = ctx.createBufferSource();
-        snap.buffer = this.whiteBuffer;
-        const hpf = ctx.createBiquadFilter();
-        hpf.type = 'highpass';
-        hpf.frequency.value = 1200;
-        const sGain = ctx.createGain();
-        scheduleGainEnv(sGain.gain, 0.34 * scale, now + 0.28, 0.004, 0.34);
-        snap.connect(hpf);
-        hpf.connect(sGain);
-        sGain.connect(voiceGain);
-        snap.start(now + 0.28, this.noiseOffset(0.3));
-        snap.stop(now + 0.65);
-        registerSource(snap);
-        primary = snap;
-      }
+        finish(primary);
+      } else if (kind === 'resonance') {
+        const punch = ctx.createOscillator();
+        const punchGain = ctx.createGain();
+        punch.type = 'sine';
+        scheduleExpRamp(punch.frequency, 120, 45, now, now + 0.22);
+        scheduleGainEnv(punchGain.gain, 0.38 * scale, now, 0.003, 0.25);
+        punch.connect(punchGain);
+        punchGain.connect(voiceGain);
+        punch.start(now);
+        punch.stop(now + 0.26);
+        registerSource(punch);
 
-      finish(primary);
-    } else if (kind === 'resonance') {
-      const punch = ctx.createOscillator();
-      const punchGain = ctx.createGain();
-      punch.type = 'sine';
-      scheduleExpRamp(punch.frequency, 120, 45, now, now + 0.22);
-      scheduleGainEnv(punchGain.gain, 0.38 * scale, now, 0.003, 0.25);
-      punch.connect(punchGain);
-      punchGain.connect(voiceGain);
-      punch.start(now);
-      punch.stop(now + 0.26);
-      registerSource(punch);
+        let primary: AudioScheduledSourceNode = punch;
+        const freqs = [310, 620, 935];
+        for (let i = 0; i < freqs.length; i++) {
+          const bell = ctx.createOscillator();
+          const bGain = ctx.createGain();
+          bell.type = 'sine';
+          bell.frequency.value = freqs[i]!;
+          const d = 0.48 - i * 0.09;
+          scheduleGainEnv(bGain.gain, (0.24 - i * 0.05) * scale, now, 0.003, d);
+          bell.connect(bGain);
+          bGain.connect(voiceGain);
+          bell.start(now);
+          bell.stop(now + d + 0.01);
+          registerSource(bell);
+          if (i === 0) primary = bell;
+        }
 
-      let primary: AudioScheduledSourceNode = punch;
-      const freqs = [310, 620, 935];
-      for (let i = 0; i < freqs.length; i++) {
-        const bell = ctx.createOscillator();
+        finish(primary);
+      } else {
+        // slug kinetic boom
+        const boom = ctx.createOscillator();
         const bGain = ctx.createGain();
-        bell.type = 'sine';
-        bell.frequency.value = freqs[i]!;
-        const d = 0.48 - i * 0.09;
-        scheduleGainEnv(bGain.gain, (0.24 - i * 0.05) * scale, now, 0.003, d);
-        bell.connect(bGain);
+        boom.type = 'triangle';
+        scheduleExpRamp(boom.frequency, 100, 32, now, now + 0.32);
+        scheduleGainEnv(bGain.gain, 0.5 * scale, now, 0.003, 0.35);
+        boom.connect(bGain);
         bGain.connect(voiceGain);
-        bell.start(now);
-        bell.stop(now + d + 0.01);
-        registerSource(bell);
-        if (i === 0) primary = bell;
+        boom.start(now);
+        boom.stop(now + 0.36);
+        registerSource(boom);
+
+        let primary: AudioScheduledSourceNode = boom;
+        if (this.pinkBuffer) {
+          const dust = ctx.createBufferSource();
+          dust.buffer = this.pinkBuffer;
+          const lpf = ctx.createBiquadFilter();
+          lpf.type = 'lowpass';
+          scheduleExpRamp(lpf.frequency, 750, 180, now, now + 0.36);
+          const dGain = ctx.createGain();
+          scheduleGainEnv(dGain.gain, 0.34 * scale, now, 0.005, 0.37);
+          dust.connect(lpf);
+          lpf.connect(dGain);
+          dGain.connect(voiceGain);
+          dust.start(now, this.noiseOffset(0.4));
+          dust.stop(now + 0.38);
+          registerSource(dust);
+          primary = dust;
+        }
+
+        finish(primary);
       }
-
-      finish(primary);
-    } else {
-      // slug kinetic boom
-      const boom = ctx.createOscillator();
-      const bGain = ctx.createGain();
-      boom.type = 'triangle';
-      scheduleExpRamp(boom.frequency, 100, 32, now, now + 0.32);
-      scheduleGainEnv(bGain.gain, 0.5 * scale, now, 0.003, 0.35);
-      boom.connect(bGain);
-      bGain.connect(voiceGain);
-      boom.start(now);
-      boom.stop(now + 0.36);
-      registerSource(boom);
-
-      let primary: AudioScheduledSourceNode = boom;
-      if (this.pinkBuffer) {
-        const dust = ctx.createBufferSource();
-        dust.buffer = this.pinkBuffer;
-        const lpf = ctx.createBiquadFilter();
-        lpf.type = 'lowpass';
-        scheduleExpRamp(lpf.frequency, 750, 180, now, now + 0.36);
-        const dGain = ctx.createGain();
-        scheduleGainEnv(dGain.gain, 0.34 * scale, now, 0.005, 0.37);
-        dust.connect(lpf);
-        lpf.connect(dGain);
-        dGain.connect(voiceGain);
-        dust.start(now, this.noiseOffset(0.4));
-        dust.stop(now + 0.38);
-        registerSource(dust);
-        primary = dust;
-      }
-
-      finish(primary);
-    }
+    });
   }
 
   public playVictory(stars: number): void {
@@ -762,46 +805,44 @@ export class AudioEngine {
 
     const stepSec = 0.085;
     const totalDur = notes.length * stepSec + 0.55;
-    const voice = this.allocateVoice(totalDur, 'high');
-    if (!voice) return;
-    const { ctx, now, voiceGain, registerSource, finish } = voice;
+    this.withVoice(totalDur, 'high', ({ ctx, now, voiceGain, registerSource, finish }) => {
+      const lpf = ctx.createBiquadFilter();
+      lpf.type = 'lowpass';
+      lpf.frequency.value = 3600;
+      lpf.connect(voiceGain);
 
-    const lpf = ctx.createBiquadFilter();
-    lpf.type = 'lowpass';
-    lpf.frequency.value = 3600;
-    lpf.connect(voiceGain);
+      let lastOsc: AudioScheduledSourceNode | null = null;
+      for (let i = 0; i < notes.length; i++) {
+        const freq = notes[i]!;
+        const start = now + i * stepSec;
+        const noteDur = i === notes.length - 1 ? 0.52 : 0.3;
 
-    let lastOsc: AudioScheduledSourceNode | null = null;
-    for (let i = 0; i < notes.length; i++) {
-      const freq = notes[i]!;
-      const start = now + i * stepSec;
-      const noteDur = i === notes.length - 1 ? 0.52 : 0.3;
+        const tri = ctx.createOscillator();
+        const triGain = ctx.createGain();
+        tri.type = 'triangle';
+        tri.frequency.value = freq;
+        scheduleGainEnv(triGain.gain, 0.22, start, 0.012, noteDur);
+        tri.connect(triGain);
+        triGain.connect(lpf);
+        tri.start(start);
+        tri.stop(start + noteDur + 0.02);
+        registerSource(tri);
+        lastOsc = tri;
 
-      const tri = ctx.createOscillator();
-      const triGain = ctx.createGain();
-      tri.type = 'triangle';
-      tri.frequency.value = freq;
-      scheduleGainEnv(triGain.gain, 0.22, start, 0.012, noteDur);
-      tri.connect(triGain);
-      triGain.connect(lpf);
-      tri.start(start);
-      tri.stop(start + noteDur + 0.02);
-      registerSource(tri);
-      lastOsc = tri;
+        const oct = ctx.createOscillator();
+        const octGain = ctx.createGain();
+        oct.type = 'sine';
+        oct.frequency.value = freq * 0.5;
+        scheduleGainEnv(octGain.gain, 0.1, start, 0.015, noteDur);
+        oct.connect(octGain);
+        octGain.connect(lpf);
+        oct.start(start);
+        oct.stop(start + noteDur + 0.02);
+        registerSource(oct);
+      }
 
-      const oct = ctx.createOscillator();
-      const octGain = ctx.createGain();
-      oct.type = 'sine';
-      oct.frequency.value = freq * 0.5;
-      scheduleGainEnv(octGain.gain, 0.1, start, 0.015, noteDur);
-      oct.connect(octGain);
-      octGain.connect(lpf);
-      oct.start(start);
-      oct.stop(start + noteDur + 0.02);
-      registerSource(oct);
-    }
-
-    finish(lastOsc);
+      finish(lastOsc);
+    });
   }
 
   public dispose(): void {
@@ -811,6 +852,26 @@ export class AudioEngine {
     this.disposed = true;
     this.unlocked = false;
 
+    for (const voice of Array.from(this.activeVoices)) {
+      voice.release();
+    }
+    this.activeVoices.clear();
+
+    this.cleanupAudioGraph(true);
+  }
+
+  private safeDisconnect(node: AudioNode | null | undefined): void {
+    if (!node) {
+      return;
+    }
+    try {
+      node.disconnect();
+    } catch {
+      // Ignore individual node disconnect errors
+    }
+  }
+
+  private cleanupAudioGraph(closeCtx: boolean): void {
     for (const voice of Array.from(this.activeVoices)) {
       voice.release();
     }
@@ -826,18 +887,14 @@ export class AudioEngine {
     } catch {
       // Ignore
     }
-    try {
-      this.ambientSource?.disconnect();
-      this.ambientFilter?.disconnect();
-      this.ambientLfo?.disconnect();
-      this.ambientLfoGain?.disconnect();
-      this.ambientGain?.disconnect();
-      this.sfxBus?.disconnect();
-      this.compressor?.disconnect();
-      this.masterGain?.disconnect();
-    } catch {
-      // Ignore disconnect errors
-    }
+    this.safeDisconnect(this.ambientSource);
+    this.safeDisconnect(this.ambientFilter);
+    this.safeDisconnect(this.ambientLfo);
+    this.safeDisconnect(this.ambientLfoGain);
+    this.safeDisconnect(this.ambientGain);
+    this.safeDisconnect(this.sfxBus);
+    this.safeDisconnect(this.compressor);
+    this.safeDisconnect(this.masterGain);
 
     const ctxToClose = this.ctx;
     this.ctx = null;
@@ -852,8 +909,12 @@ export class AudioEngine {
     this.whiteBuffer = null;
     this.pinkBuffer = null;
     this.brownBuffer = null;
+    this.lastImpactMs = -Infinity;
+    this.lastImpactImpulse = 0;
+    this.lastFractureMs = -Infinity;
+    this.lastSplashMs = -Infinity;
 
-    if (ctxToClose && typeof ctxToClose.close === 'function') {
+    if (closeCtx && ctxToClose && typeof ctxToClose.close === 'function') {
       try {
         void Promise.resolve(ctxToClose.close()).catch(() => {});
       } catch {
@@ -909,24 +970,29 @@ export class AudioEngine {
 
     // Gentle coastal wind / surf ambient bed (does not consume transient SFX voice cap)
     if (this.pinkBuffer) {
+      let ambientSrc: AudioBufferSourceNode | null = null;
+      let filter: BiquadFilterNode | null = null;
+      let ambientGain: GainNode | null = null;
+      let lfo: OscillatorNode | null = null;
+      let lfoGain: GainNode | null = null;
       try {
-        const ambientSrc = ctx.createBufferSource();
+        ambientSrc = ctx.createBufferSource();
         ambientSrc.buffer = this.pinkBuffer;
         ambientSrc.loop = true;
 
-        const filter = ctx.createBiquadFilter();
+        filter = ctx.createBiquadFilter();
         filter.type = 'bandpass';
         filter.frequency.value = 320;
         filter.Q.value = 0.72;
 
-        const ambientGain = ctx.createGain();
+        ambientGain = ctx.createGain();
         ambientGain.gain.value = this.muted || this.hidden ? 0 : AMBIENT_ACTIVE_GAIN;
 
-        const lfo = ctx.createOscillator();
+        lfo = ctx.createOscillator();
         lfo.type = 'sine';
         lfo.frequency.value = 0.11;
 
-        const lfoGain = ctx.createGain();
+        lfoGain = ctx.createGain();
         lfoGain.gain.value = 140;
 
         lfo.connect(lfoGain);
@@ -945,7 +1011,26 @@ export class AudioEngine {
         this.ambientLfo = lfo;
         this.ambientLfoGain = lfoGain;
       } catch {
-        // Ignore ambient errors on stripped mocks
+        try {
+          ambientSrc?.stop();
+        } catch {
+          // Ignore stop errors if node was never started
+        }
+        try {
+          lfo?.stop();
+        } catch {
+          // Ignore stop errors if node was never started
+        }
+        this.safeDisconnect(ambientSrc);
+        this.safeDisconnect(filter);
+        this.safeDisconnect(lfo);
+        this.safeDisconnect(lfoGain);
+        this.safeDisconnect(ambientGain);
+        this.ambientSource = null;
+        this.ambientFilter = null;
+        this.ambientGain = null;
+        this.ambientLfo = null;
+        this.ambientLfoGain = null;
       }
     }
   }
@@ -965,7 +1050,14 @@ export class AudioEngine {
   }
 
   private canPlaySfx(): boolean {
-    return !this.disposed && !this.muted && !this.hidden && this.ctx !== null && this.sfxBus !== null;
+    return (
+      !this.disposed &&
+      !this.muted &&
+      !this.hidden &&
+      this.ctx !== null &&
+      (this.ctx.state as string) !== 'closed' &&
+      this.sfxBus !== null
+    );
   }
 
   private nowMs(): number {
@@ -1014,13 +1106,7 @@ export class AudioEngine {
   private allocateVoice(
     durationSec: number,
     priority: VoicePriority,
-  ): {
-    ctx: AudioContext;
-    now: number;
-    voiceGain: GainNode;
-    registerSource: (src: AudioScheduledSourceNode) => void;
-    finish: (primarySource: AudioScheduledSourceNode | null) => void;
-  } | null {
+  ): AllocatedVoice | null {
     if (!this.canPlaySfx() || !this.ctx || !this.sfxBus) {
       return null;
     }
@@ -1036,9 +1122,14 @@ export class AudioEngine {
     const ctx = this.ctx;
     const now = safeNum(ctx.currentTime, 0, 0, 1e9);
     const dur = safeNum(durationSec, 0.25, 0.04, 4.0);
-    const voiceGain = ctx.createGain();
-    voiceGain.gain.value = 1.0;
-    voiceGain.connect(this.sfxBus);
+    let voiceGain: GainNode;
+    try {
+      voiceGain = ctx.createGain();
+      voiceGain.gain.value = 1.0;
+      voiceGain.connect(this.sfxBus);
+    } catch {
+      return null;
+    }
 
     const sources: AudioScheduledSourceNode[] = [];
     let released = false;
@@ -1101,7 +1192,24 @@ export class AudioEngine {
           primarySource.onended = release;
         }
       },
+      release,
     };
+  }
+
+  private withVoice(
+    durationSec: number,
+    priority: VoicePriority,
+    build: (voice: AllocatedVoice) => void,
+  ): void {
+    const voice = this.allocateVoice(durationSec, priority);
+    if (!voice) {
+      return;
+    }
+    try {
+      build(voice);
+    } catch {
+      voice.release();
+    }
   }
 
   private selectPrimaryMaterial(a: MaterialKind, b: MaterialKind): MaterialKind {
@@ -1114,355 +1222,339 @@ export class AudioEngine {
 
   private synthStoneImpact(intensity: number, priority: VoicePriority): void {
     const dur = 0.18 + intensity * 0.14;
-    const voice = this.allocateVoice(dur, priority);
-    if (!voice) return;
-    const { ctx, now, voiceGain, registerSource, finish } = voice;
+    this.withVoice(dur, priority, ({ ctx, now, voiceGain, registerSource, finish }) => {
+      const sub = ctx.createOscillator();
+      const subGain = ctx.createGain();
+      sub.type = 'triangle';
+      scheduleExpRamp(sub.frequency, 105 + intensity * 25, 36, now, now + 0.16);
+      scheduleGainEnv(subGain.gain, 0.44 * intensity, now, 0.003, dur);
+      sub.connect(subGain);
+      subGain.connect(voiceGain);
+      sub.start(now);
+      sub.stop(now + dur);
+      registerSource(sub);
 
-    const sub = ctx.createOscillator();
-    const subGain = ctx.createGain();
-    sub.type = 'triangle';
-    scheduleExpRamp(sub.frequency, 105 + intensity * 25, 36, now, now + 0.16);
-    scheduleGainEnv(subGain.gain, 0.44 * intensity, now, 0.003, dur);
-    sub.connect(subGain);
-    subGain.connect(voiceGain);
-    sub.start(now);
-    sub.stop(now + dur);
-    registerSource(sub);
+      let primary: AudioScheduledSourceNode = sub;
+      if (this.pinkBuffer) {
+        const noise = ctx.createBufferSource();
+        noise.buffer = this.pinkBuffer;
+        const lpf = ctx.createBiquadFilter();
+        lpf.type = 'lowpass';
+        lpf.frequency.value = 240 + 680 * intensity;
+        lpf.Q.value = 1.2;
+        const nGain = ctx.createGain();
+        scheduleGainEnv(nGain.gain, 0.34 * intensity, now, 0.004, dur);
+        noise.connect(lpf);
+        lpf.connect(nGain);
+        nGain.connect(voiceGain);
+        noise.start(now, this.noiseOffset(0.5));
+        noise.stop(now + dur);
+        registerSource(noise);
+        primary = noise;
+      }
 
-    let primary: AudioScheduledSourceNode = sub;
-    if (this.pinkBuffer) {
-      const noise = ctx.createBufferSource();
-      noise.buffer = this.pinkBuffer;
-      const lpf = ctx.createBiquadFilter();
-      lpf.type = 'lowpass';
-      lpf.frequency.value = 240 + 680 * intensity;
-      lpf.Q.value = 1.2;
-      const nGain = ctx.createGain();
-      scheduleGainEnv(nGain.gain, 0.34 * intensity, now, 0.004, dur);
-      noise.connect(lpf);
-      lpf.connect(nGain);
-      nGain.connect(voiceGain);
-      noise.start(now, this.noiseOffset(0.5));
-      noise.stop(now + dur);
-      registerSource(noise);
-      primary = noise;
-    }
-
-    finish(primary);
+      finish(primary);
+    });
   }
 
   private synthMetallicImpact(mat: 'steel' | 'brass', intensity: number, priority: VoicePriority): void {
     const dur = 0.42;
-    const voice = this.allocateVoice(dur, priority);
-    if (!voice) return;
-    const { ctx, now, voiceGain, registerSource, finish } = voice;
+    this.withVoice(dur, priority, ({ ctx, now, voiceGain, registerSource, finish }) => {
+      const f0 = mat === 'steel' ? 340 + (this.jitterCounter % 5) * 20 : 260 + (this.jitterCounter % 5) * 16;
+      const ratios = mat === 'steel' ? [1, 2.756, 5.404] : [1, 2.04, 3.31];
+      const decays = [0.42, 0.28, 0.16];
+      let primary: AudioScheduledSourceNode | null = null;
 
-    const f0 = mat === 'steel' ? 340 + (this.jitterCounter % 5) * 20 : 260 + (this.jitterCounter % 5) * 16;
-    const ratios = mat === 'steel' ? [1, 2.756, 5.404] : [1, 2.04, 3.31];
-    const decays = [0.42, 0.28, 0.16];
-    let primary: AudioScheduledSourceNode | null = null;
+      for (let i = 0; i < ratios.length; i++) {
+        const osc = ctx.createOscillator();
+        const g = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.value = f0 * ratios[i]!;
+        scheduleGainEnv(g.gain, (0.24 - i * 0.06) * intensity, now, 0.002, decays[i]!);
+        osc.connect(g);
+        g.connect(voiceGain);
+        osc.start(now);
+        osc.stop(now + decays[i]! + 0.01);
+        registerSource(osc);
+        if (i === 0) primary = osc;
+      }
 
-    for (let i = 0; i < ratios.length; i++) {
-      const osc = ctx.createOscillator();
-      const g = ctx.createGain();
-      osc.type = 'sine';
-      osc.frequency.value = f0 * ratios[i]!;
-      scheduleGainEnv(g.gain, (0.24 - i * 0.06) * intensity, now, 0.002, decays[i]!);
-      osc.connect(g);
-      g.connect(voiceGain);
-      osc.start(now);
-      osc.stop(now + decays[i]! + 0.01);
-      registerSource(osc);
-      if (i === 0) primary = osc;
-    }
+      if (this.whiteBuffer) {
+        const click = ctx.createBufferSource();
+        click.buffer = this.whiteBuffer;
+        const bpf = ctx.createBiquadFilter();
+        bpf.type = 'bandpass';
+        bpf.frequency.value = 2400;
+        const cGain = ctx.createGain();
+        scheduleGainEnv(cGain.gain, 0.22 * intensity, now, 0.001, 0.028);
+        click.connect(bpf);
+        bpf.connect(cGain);
+        cGain.connect(voiceGain);
+        click.start(now, this.noiseOffset(0.2));
+        click.stop(now + 0.032);
+        registerSource(click);
+      }
 
-    if (this.whiteBuffer) {
-      const click = ctx.createBufferSource();
-      click.buffer = this.whiteBuffer;
-      const bpf = ctx.createBiquadFilter();
-      bpf.type = 'bandpass';
-      bpf.frequency.value = 2400;
-      const cGain = ctx.createGain();
-      scheduleGainEnv(cGain.gain, 0.22 * intensity, now, 0.001, 0.028);
-      click.connect(bpf);
-      bpf.connect(cGain);
-      cGain.connect(voiceGain);
-      click.start(now, this.noiseOffset(0.2));
-      click.stop(now + 0.032);
-      registerSource(click);
-    }
-
-    finish(primary);
+      finish(primary);
+    });
   }
 
   private synthGlassImpact(intensity: number, priority: VoicePriority): void {
     const dur = 0.16;
-    const voice = this.allocateVoice(dur, priority);
-    if (!voice) return;
-    const { ctx, now, voiceGain, registerSource, finish } = voice;
+    this.withVoice(dur, priority, ({ ctx, now, voiceGain, registerSource, finish }) => {
+      const base = 2200 + (this.jitterCounter % 6) * 200;
+      const osc1 = ctx.createOscillator();
+      const g1 = ctx.createGain();
+      osc1.type = 'sine';
+      osc1.frequency.value = base;
+      scheduleGainEnv(g1.gain, 0.22 * intensity, now, 0.002, 0.14);
+      osc1.connect(g1);
+      g1.connect(voiceGain);
+      osc1.start(now);
+      osc1.stop(now + 0.15);
+      registerSource(osc1);
 
-    const base = 2200 + (this.jitterCounter % 6) * 200;
-    const osc1 = ctx.createOscillator();
-    const g1 = ctx.createGain();
-    osc1.type = 'sine';
-    osc1.frequency.value = base;
-    scheduleGainEnv(g1.gain, 0.22 * intensity, now, 0.002, 0.14);
-    osc1.connect(g1);
-    g1.connect(voiceGain);
-    osc1.start(now);
-    osc1.stop(now + 0.15);
-    registerSource(osc1);
+      const osc2 = ctx.createOscillator();
+      const g2 = ctx.createGain();
+      osc2.type = 'sine';
+      osc2.frequency.value = base * 1.47;
+      scheduleGainEnv(g2.gain, 0.16 * intensity, now, 0.002, 0.12);
+      osc2.connect(g2);
+      g2.connect(voiceGain);
+      osc2.start(now);
+      osc2.stop(now + 0.13);
+      registerSource(osc2);
 
-    const osc2 = ctx.createOscillator();
-    const g2 = ctx.createGain();
-    osc2.type = 'sine';
-    osc2.frequency.value = base * 1.47;
-    scheduleGainEnv(g2.gain, 0.16 * intensity, now, 0.002, 0.12);
-    osc2.connect(g2);
-    g2.connect(voiceGain);
-    osc2.start(now);
-    osc2.stop(now + 0.13);
-    registerSource(osc2);
+      if (this.whiteBuffer) {
+        const ping = ctx.createBufferSource();
+        ping.buffer = this.whiteBuffer;
+        const hpf = ctx.createBiquadFilter();
+        hpf.type = 'highpass';
+        hpf.frequency.value = 3800;
+        const pGain = ctx.createGain();
+        scheduleGainEnv(pGain.gain, 0.24 * intensity, now, 0.001, 0.06);
+        ping.connect(hpf);
+        hpf.connect(pGain);
+        pGain.connect(voiceGain);
+        ping.start(now, this.noiseOffset(0.3));
+        ping.stop(now + 0.065);
+        registerSource(ping);
+      }
 
-    if (this.whiteBuffer) {
-      const ping = ctx.createBufferSource();
-      ping.buffer = this.whiteBuffer;
-      const hpf = ctx.createBiquadFilter();
-      hpf.type = 'highpass';
-      hpf.frequency.value = 3800;
-      const pGain = ctx.createGain();
-      scheduleGainEnv(pGain.gain, 0.24 * intensity, now, 0.001, 0.06);
-      ping.connect(hpf);
-      hpf.connect(pGain);
-      pGain.connect(voiceGain);
-      ping.start(now, this.noiseOffset(0.3));
-      ping.stop(now + 0.065);
-      registerSource(ping);
-    }
-
-    finish(osc1);
+      finish(osc1);
+    });
   }
 
   private synthTimberImpact(intensity: number, priority: VoicePriority): void {
     const dur = 0.14;
-    const voice = this.allocateVoice(dur, priority);
-    if (!voice) return;
-    const { ctx, now, voiceGain, registerSource, finish } = voice;
+    this.withVoice(dur, priority, ({ ctx, now, voiceGain, registerSource, finish }) => {
+      const body = ctx.createOscillator();
+      const bGain = ctx.createGain();
+      body.type = 'sine';
+      scheduleExpRamp(body.frequency, 165, 90, now, now + 0.09);
+      scheduleGainEnv(bGain.gain, 0.34 * intensity, now, 0.003, 0.11);
+      body.connect(bGain);
+      bGain.connect(voiceGain);
+      body.start(now);
+      body.stop(now + 0.12);
+      registerSource(body);
 
-    const body = ctx.createOscillator();
-    const bGain = ctx.createGain();
-    body.type = 'sine';
-    scheduleExpRamp(body.frequency, 165, 90, now, now + 0.09);
-    scheduleGainEnv(bGain.gain, 0.34 * intensity, now, 0.003, 0.11);
-    body.connect(bGain);
-    bGain.connect(voiceGain);
-    body.start(now);
-    body.stop(now + 0.12);
-    registerSource(body);
+      let primary: AudioScheduledSourceNode = body;
+      if (this.pinkBuffer) {
+        const knock = ctx.createBufferSource();
+        knock.buffer = this.pinkBuffer;
+        const bpf = ctx.createBiquadFilter();
+        bpf.type = 'bandpass';
+        bpf.frequency.value = 520;
+        bpf.Q.value = 3.2;
+        const kGain = ctx.createGain();
+        scheduleGainEnv(kGain.gain, 0.3 * intensity, now, 0.002, 0.12);
+        knock.connect(bpf);
+        bpf.connect(kGain);
+        kGain.connect(voiceGain);
+        knock.start(now, this.noiseOffset(0.3));
+        knock.stop(now + 0.13);
+        registerSource(knock);
+        primary = knock;
+      }
 
-    let primary: AudioScheduledSourceNode = body;
-    if (this.pinkBuffer) {
-      const knock = ctx.createBufferSource();
-      knock.buffer = this.pinkBuffer;
-      const bpf = ctx.createBiquadFilter();
-      bpf.type = 'bandpass';
-      bpf.frequency.value = 520;
-      bpf.Q.value = 3.2;
-      const kGain = ctx.createGain();
-      scheduleGainEnv(kGain.gain, 0.3 * intensity, now, 0.002, 0.12);
-      knock.connect(bpf);
-      bpf.connect(kGain);
-      kGain.connect(voiceGain);
-      knock.start(now, this.noiseOffset(0.3));
-      knock.stop(now + 0.13);
-      registerSource(knock);
-      primary = knock;
-    }
-
-    finish(primary);
+      finish(primary);
+    });
   }
 
   private synthGlassFracture(intensity: number, priority: VoicePriority): void {
     const dur = 0.3;
-    const voice = this.allocateVoice(dur, priority);
-    if (!voice) return;
-    const { ctx, now, voiceGain, registerSource, finish } = voice;
+    this.withVoice(dur, priority, ({ ctx, now, voiceGain, registerSource, finish }) => {
+      let primary: AudioScheduledSourceNode | null = null;
+      if (this.whiteBuffer) {
+        const shatter = ctx.createBufferSource();
+        shatter.buffer = this.whiteBuffer;
+        const hpf = ctx.createBiquadFilter();
+        hpf.type = 'highpass';
+        hpf.frequency.value = 3200;
+        const sGain = ctx.createGain();
+        scheduleGainEnv(sGain.gain, 0.36 * intensity, now, 0.003, 0.26);
+        shatter.connect(hpf);
+        hpf.connect(sGain);
+        sGain.connect(voiceGain);
+        shatter.start(now, this.noiseOffset(0.3));
+        shatter.stop(now + 0.28);
+        registerSource(shatter);
+        primary = shatter;
+      }
 
-    let primary: AudioScheduledSourceNode | null = null;
-    if (this.whiteBuffer) {
-      const shatter = ctx.createBufferSource();
-      shatter.buffer = this.whiteBuffer;
-      const hpf = ctx.createBiquadFilter();
-      hpf.type = 'highpass';
-      hpf.frequency.value = 3200;
-      const sGain = ctx.createGain();
-      scheduleGainEnv(sGain.gain, 0.36 * intensity, now, 0.003, 0.26);
-      shatter.connect(hpf);
-      hpf.connect(sGain);
-      sGain.connect(voiceGain);
-      shatter.start(now, this.noiseOffset(0.3));
-      shatter.stop(now + 0.28);
-      registerSource(shatter);
-      primary = shatter;
-    }
+      const offsets = [0, 0.022, 0.048, 0.075];
+      const freqs = [2800, 3900, 4700, 5600];
+      for (let i = 0; i < offsets.length; i++) {
+        const osc = ctx.createOscillator();
+        const g = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.value = freqs[i]!;
+        const start = now + offsets[i]!;
+        scheduleGainEnv(g.gain, 0.14 * intensity, start, 0.002, 0.12);
+        osc.connect(g);
+        g.connect(voiceGain);
+        osc.start(start);
+        osc.stop(start + 0.13);
+        registerSource(osc);
+        if (!primary) primary = osc;
+      }
 
-    const offsets = [0, 0.022, 0.048, 0.075];
-    const freqs = [2800, 3900, 4700, 5600];
-    for (let i = 0; i < offsets.length; i++) {
-      const osc = ctx.createOscillator();
-      const g = ctx.createGain();
-      osc.type = 'sine';
-      osc.frequency.value = freqs[i]!;
-      const start = now + offsets[i]!;
-      scheduleGainEnv(g.gain, 0.14 * intensity, start, 0.002, 0.12);
-      osc.connect(g);
-      g.connect(voiceGain);
-      osc.start(start);
-      osc.stop(start + 0.13);
-      registerSource(osc);
-      if (!primary) primary = osc;
-    }
-
-    finish(primary);
+      finish(primary);
+    });
   }
 
   private synthStoneFracture(intensity: number, priority: VoicePriority): void {
     const dur = 0.4;
-    const voice = this.allocateVoice(dur, priority);
-    if (!voice) return;
-    const { ctx, now, voiceGain, registerSource, finish } = voice;
+    this.withVoice(dur, priority, ({ ctx, now, voiceGain, registerSource, finish }) => {
+      const thud = ctx.createOscillator();
+      const tGain = ctx.createGain();
+      thud.type = 'triangle';
+      scheduleExpRamp(thud.frequency, 78, 36, now, now + 0.2);
+      scheduleGainEnv(tGain.gain, 0.42 * intensity, now, 0.003, 0.22);
+      thud.connect(tGain);
+      tGain.connect(voiceGain);
+      thud.start(now);
+      thud.stop(now + 0.24);
+      registerSource(thud);
 
-    const thud = ctx.createOscillator();
-    const tGain = ctx.createGain();
-    thud.type = 'triangle';
-    scheduleExpRamp(thud.frequency, 78, 36, now, now + 0.2);
-    scheduleGainEnv(tGain.gain, 0.42 * intensity, now, 0.003, 0.22);
-    thud.connect(tGain);
-    tGain.connect(voiceGain);
-    thud.start(now);
-    thud.stop(now + 0.24);
-    registerSource(thud);
-
-    let primary: AudioScheduledSourceNode = thud;
-    if (this.whiteBuffer) {
-      const crack = ctx.createBufferSource();
-      crack.buffer = this.whiteBuffer;
-      const bpf = ctx.createBiquadFilter();
-      bpf.type = 'bandpass';
-      bpf.frequency.value = 1400;
-      const cGain = ctx.createGain();
-      scheduleGainEnv(cGain.gain, 0.34 * intensity, now, 0.002, 0.048);
-      crack.connect(bpf);
-      bpf.connect(cGain);
-      cGain.connect(voiceGain);
-      crack.start(now, this.noiseOffset(0.3));
-      crack.stop(now + 0.055);
-      registerSource(crack);
-    }
-
-    if (this.pinkBuffer) {
-      const crumble = ctx.createBufferSource();
-      crumble.buffer = this.pinkBuffer;
-      const bpf = ctx.createBiquadFilter();
-      bpf.type = 'bandpass';
-      scheduleExpRamp(bpf.frequency, 620, 250, now, now + 0.38);
-      const rGain = ctx.createGain();
-      scheduleGainEnv(rGain.gain, 0.38 * intensity, now, 0.008, 0.38);
-      crumble.connect(bpf);
-      bpf.connect(rGain);
-      rGain.connect(voiceGain);
-      crumble.start(now, this.noiseOffset(0.4));
-      crumble.stop(now + 0.4);
-      registerSource(crumble);
-      primary = crumble;
-    }
-
-    finish(primary);
-  }
-
-  private synthMetalFracture(intensity: number, priority: VoicePriority): void {
-    const dur = 0.38;
-    const voice = this.allocateVoice(dur, priority);
-    if (!voice) return;
-    const { ctx, now, voiceGain, registerSource, finish } = voice;
-
-    let primary: AudioScheduledSourceNode | null = null;
-    if (this.whiteBuffer) {
-      const shear = ctx.createBufferSource();
-      shear.buffer = this.whiteBuffer;
-      const bpf = ctx.createBiquadFilter();
-      bpf.type = 'bandpass';
-      bpf.Q.value = 5.5;
-      scheduleExpRamp(bpf.frequency, 1800, 900, now, now + 0.12);
-      const sGain = ctx.createGain();
-      scheduleGainEnv(sGain.gain, 0.3 * intensity, now, 0.002, 0.13);
-      shear.connect(bpf);
-      bpf.connect(sGain);
-      sGain.connect(voiceGain);
-      shear.start(now, this.noiseOffset(0.3));
-      shear.stop(now + 0.14);
-      registerSource(shear);
-    }
-
-    for (const freq of [410, 1130]) {
-      const bar = ctx.createOscillator();
-      const bGain = ctx.createGain();
-      bar.type = 'sine';
-      bar.frequency.value = freq;
-      scheduleGainEnv(bGain.gain, 0.22 * intensity, now, 0.003, 0.36);
-      bar.connect(bGain);
-      bGain.connect(voiceGain);
-      bar.start(now);
-      bar.stop(now + 0.37);
-      registerSource(bar);
-      if (!primary) primary = bar;
-    }
-
-    finish(primary);
-  }
-
-  private synthTimberFracture(intensity: number, priority: VoicePriority): void {
-    const dur = 0.18;
-    const voice = this.allocateVoice(dur, priority);
-    if (!voice) return;
-    const { ctx, now, voiceGain, registerSource, finish } = voice;
-
-    const drop = ctx.createOscillator();
-    const dGain = ctx.createGain();
-    drop.type = 'triangle';
-    scheduleExpRamp(drop.frequency, 220, 110, now, now + 0.12);
-    scheduleGainEnv(dGain.gain, 0.32 * intensity, now, 0.003, 0.14);
-    drop.connect(dGain);
-    dGain.connect(voiceGain);
-    drop.start(now);
-    drop.stop(now + 0.15);
-    registerSource(drop);
-
-    let primary: AudioScheduledSourceNode = drop;
-    if (this.whiteBuffer) {
-      const specs = [
-        { delay: 0, freq: 950 },
-        { delay: 0.024, freq: 1650 },
-      ];
-      for (const spec of specs) {
+      let primary: AudioScheduledSourceNode = thud;
+      if (this.whiteBuffer) {
         const crack = ctx.createBufferSource();
         crack.buffer = this.whiteBuffer;
         const bpf = ctx.createBiquadFilter();
         bpf.type = 'bandpass';
-        bpf.frequency.value = spec.freq;
-        bpf.Q.value = 3.5;
+        bpf.frequency.value = 1400;
         const cGain = ctx.createGain();
-        scheduleGainEnv(cGain.gain, 0.32 * intensity, now + spec.delay, 0.002, 0.09);
+        scheduleGainEnv(cGain.gain, 0.34 * intensity, now, 0.002, 0.048);
         crack.connect(bpf);
         bpf.connect(cGain);
         cGain.connect(voiceGain);
-        crack.start(now + spec.delay, this.noiseOffset(0.25));
-        crack.stop(now + spec.delay + 0.11);
+        crack.start(now, this.noiseOffset(0.3));
+        crack.stop(now + 0.055);
         registerSource(crack);
-        primary = crack;
       }
-    }
 
-    finish(primary);
+      if (this.pinkBuffer) {
+        const crumble = ctx.createBufferSource();
+        crumble.buffer = this.pinkBuffer;
+        const bpf = ctx.createBiquadFilter();
+        bpf.type = 'bandpass';
+        scheduleExpRamp(bpf.frequency, 620, 250, now, now + 0.38);
+        const rGain = ctx.createGain();
+        scheduleGainEnv(rGain.gain, 0.38 * intensity, now, 0.008, 0.38);
+        crumble.connect(bpf);
+        bpf.connect(rGain);
+        rGain.connect(voiceGain);
+        crumble.start(now, this.noiseOffset(0.4));
+        crumble.stop(now + 0.4);
+        registerSource(crumble);
+        primary = crumble;
+      }
+
+      finish(primary);
+    });
+  }
+
+  private synthMetalFracture(intensity: number, priority: VoicePriority): void {
+    const dur = 0.38;
+    this.withVoice(dur, priority, ({ ctx, now, voiceGain, registerSource, finish }) => {
+      let primary: AudioScheduledSourceNode | null = null;
+      if (this.whiteBuffer) {
+        const shear = ctx.createBufferSource();
+        shear.buffer = this.whiteBuffer;
+        const bpf = ctx.createBiquadFilter();
+        bpf.type = 'bandpass';
+        bpf.Q.value = 5.5;
+        scheduleExpRamp(bpf.frequency, 1800, 900, now, now + 0.12);
+        const sGain = ctx.createGain();
+        scheduleGainEnv(sGain.gain, 0.3 * intensity, now, 0.002, 0.13);
+        shear.connect(bpf);
+        bpf.connect(sGain);
+        sGain.connect(voiceGain);
+        shear.start(now, this.noiseOffset(0.3));
+        shear.stop(now + 0.14);
+        registerSource(shear);
+      }
+
+      for (const freq of [410, 1130]) {
+        const bar = ctx.createOscillator();
+        const bGain = ctx.createGain();
+        bar.type = 'sine';
+        bar.frequency.value = freq;
+        scheduleGainEnv(bGain.gain, 0.22 * intensity, now, 0.003, 0.36);
+        bar.connect(bGain);
+        bGain.connect(voiceGain);
+        bar.start(now);
+        bar.stop(now + 0.37);
+        registerSource(bar);
+        if (!primary) primary = bar;
+      }
+
+      finish(primary);
+    });
+  }
+
+  private synthTimberFracture(intensity: number, priority: VoicePriority): void {
+    const dur = 0.18;
+    this.withVoice(dur, priority, ({ ctx, now, voiceGain, registerSource, finish }) => {
+      const drop = ctx.createOscillator();
+      const dGain = ctx.createGain();
+      drop.type = 'triangle';
+      scheduleExpRamp(drop.frequency, 220, 110, now, now + 0.12);
+      scheduleGainEnv(dGain.gain, 0.32 * intensity, now, 0.003, 0.14);
+      drop.connect(dGain);
+      dGain.connect(voiceGain);
+      drop.start(now);
+      drop.stop(now + 0.15);
+      registerSource(drop);
+
+      let primary: AudioScheduledSourceNode = drop;
+      if (this.whiteBuffer) {
+        const specs = [
+          { delay: 0, freq: 950 },
+          { delay: 0.024, freq: 1650 },
+        ];
+        for (const spec of specs) {
+          const crack = ctx.createBufferSource();
+          crack.buffer = this.whiteBuffer;
+          const bpf = ctx.createBiquadFilter();
+          bpf.type = 'bandpass';
+          bpf.frequency.value = spec.freq;
+          bpf.Q.value = 3.5;
+          const cGain = ctx.createGain();
+          scheduleGainEnv(cGain.gain, 0.32 * intensity, now + spec.delay, 0.002, 0.09);
+          crack.connect(bpf);
+          bpf.connect(cGain);
+          cGain.connect(voiceGain);
+          crack.start(now + spec.delay, this.noiseOffset(0.25));
+          crack.stop(now + spec.delay + 0.11);
+          registerSource(crack);
+          primary = crack;
+        }
+      }
+
+      finish(primary);
+    });
   }
 }

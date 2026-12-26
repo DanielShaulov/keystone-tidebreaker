@@ -44,6 +44,7 @@ export class GameLoop {
   private simTime = 0;
   private rafId: number | null = null;
   private visibilityConnected = false;
+  private disposed = false;
 
   constructor(callbacks: GameLoopCallbacks, options: GameLoopOptions = {}) {
     this.callbacks = callbacks;
@@ -72,12 +73,13 @@ export class GameLoop {
   }
 
   public start(): void {
-    if (this.running) {
+    if (this.running || this.disposed) {
       return;
     }
 
     this.running = true;
     const doc = this.documentTarget;
+    const prevHidden = this.hiddenPaused;
 
     if (doc && !this.visibilityConnected) {
       this.timer.connect(doc as Document);
@@ -85,9 +87,16 @@ export class GameLoop {
       this.visibilityConnected = true;
       this.hiddenPaused = Boolean(doc.hidden);
     } else {
-      this.hiddenPaused = false;
+      this.hiddenPaused = doc ? Boolean(doc.hidden) : false;
     }
 
+    if (this.hiddenPaused !== prevHidden) {
+      this.callbacks.onVisibilityChange?.(this.hiddenPaused);
+    }
+
+    if (!this.running || this.disposed) {
+      return;
+    }
     this.timer.reset();
     this.scheduleNextFrame();
   }
@@ -111,6 +120,10 @@ export class GameLoop {
   }
 
   public dispose(): void {
+    if (this.disposed) {
+      return;
+    }
+    this.disposed = true;
     this.stop();
     this.timer.dispose();
   }
@@ -175,7 +188,7 @@ export class GameLoop {
       ? Math.max(0, Math.min(rawFrameDtSec, this.maxFrameDt))
       : 0;
 
-    if (this.paused || this.hiddenPaused) {
+    if (this.disposed || this.paused || this.hiddenPaused) {
       return {
         clampedDt: 0,
         substeps: 0,
@@ -200,6 +213,8 @@ export class GameLoop {
     const stepEpsilon = Math.min(1e-9, this.fixedDt * 1e-6);
     let substeps = 0;
 
+    const wasRunning = this.running;
+
     if (!frozen && effectiveDt > 0 && this.timeScale > 0) {
       this.accumulator += effectiveDt * this.timeScale;
 
@@ -208,7 +223,16 @@ export class GameLoop {
         this.simTime += this.fixedDt;
         this.callbacks.onFixedStep(this.fixedDt, this.simTime);
         substeps++;
-        if (this.hitstopRemaining > 0) {
+        if (this.disposed || this.paused || this.hiddenPaused || (wasRunning && !this.running)) {
+          this.accumulator = 0;
+          return {
+            clampedDt,
+            substeps,
+            alpha: 0,
+            frozen: true,
+          };
+        }
+        if (this.hitstopRemaining > 0 || this.timeScale <= 0) {
           this.accumulator = 0;
           frozen = true;
           break;
@@ -234,7 +258,7 @@ export class GameLoop {
   }
 
   private scheduleNextFrame(): void {
-    if (!this.running || typeof requestAnimationFrame !== 'function') {
+    if (!this.running || this.disposed || typeof requestAnimationFrame !== 'function') {
       return;
     }
     this.rafId = requestAnimationFrame(this.rafCallback);
@@ -256,6 +280,9 @@ export class GameLoop {
   };
 
   private readonly handleVisibilityChange = (): void => {
+    if (this.disposed) {
+      return;
+    }
     const hidden = Boolean(this.documentTarget?.hidden);
     if (hidden === this.hiddenPaused) {
       return;

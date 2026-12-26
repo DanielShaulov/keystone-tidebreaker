@@ -126,6 +126,7 @@ export class CameraRig {
       }
     }
     if (snap) {
+      this.trauma = 0;
       this.applyCameraPose();
     }
   }
@@ -145,7 +146,7 @@ export class CameraRig {
     this.trauma = clamp(this.trauma + amount, 0, 1);
   }
 
-  public setCollapseCam(active: boolean, focusPoint?: Vec3): void {
+  public setCollapseCam(active: boolean, focusPoint?: Vec3, snap = false): void {
     this.collapseActive = active;
     if (
       active &&
@@ -155,10 +156,17 @@ export class CameraRig {
       Number.isFinite(focusPoint.z)
     ) {
       this.collapseFocusTarget.set(focusPoint.x, focusPoint.y, focusPoint.z);
-      if (!this.hasCollapseFocus || this.collapseBlend <= 0.001) {
+      if (!this.hasCollapseFocus || this.collapseBlend <= 0.001 || snap) {
         this.collapseFocus.copy(this.collapseFocusTarget);
       }
       this.hasCollapseFocus = true;
+    } else if (!active && snap) {
+      this.collapseBlend = 0;
+      this.hasCollapseFocus = false;
+      this.collapseFocus.set(0, 0, 0);
+      this.collapseFocusTarget.set(0, 0, 0);
+      this.trauma = 0;
+      this.applyCameraPose();
     }
   }
 
@@ -225,11 +233,16 @@ export class CameraRig {
     this.camera.getWorldDirection(this.scratchForward);
     this.scratchUp.set(0, 1, 0).applyQuaternion(this.camera.quaternion).normalize();
 
+    // Landscape omits portrait's 1.38x pullback and -1.6m target drop; lower the launch
+    // origin on landscape (aspect >= 1.0) to restore portrait's shallow ~-10° firing angle
+    // while leaving 100% of portrait viewports (402x874, 402x720, 320x568) bit-exact.
+    const upOffset = this.aspect >= 1.0 ? -3.2 : -1.35;
+
     const target = out ?? new THREE.Vector3();
     target
       .copy(this.camera.position)
       .addScaledVector(this.scratchForward, 3.2)
-      .addScaledVector(this.scratchUp, -1.35);
+      .addScaledVector(this.scratchUp, upOffset);
     return target;
   }
 
